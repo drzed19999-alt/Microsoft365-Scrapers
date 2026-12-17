@@ -6,11 +6,12 @@ scraper scrolls to coax more history into the DOM.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 
 from m365_lake import log_ui as ui
-from m365_lake.browser import CookiesExpired, goto_or_fail, scroll_until_stable
+from m365_lake.browser import BrowserSession, CookiesExpired, goto_or_fail
 from m365_lake.config import account_type, surface_url
 
 from .base import ScrapeContext, ScrapeReport
@@ -25,22 +26,59 @@ TEAMS_TAB = "Teams"
 
 TEAM_ROW = [
     "div[data-tid='team-item']",
-    "div[role='treeitem'][aria-label]",
+    "[id^='team-list-item_']",
+    "[data-tid*='team-list-item']",
+    "div[role='treeitem'][data-tid*='team']",
 ]
 CHANNEL_ROW = [
+    "[id^='title-channel-list-item_']",
+    "[id^='channel-list-item_']",
     "div[data-tid='channel-item']",
+    "[data-tid*='channel-list-item']",
     "a[data-tid*='channel']",
 ]
 MESSAGE_BUBBLE = [
+    "div[data-tid='channel-pane-message']",
     "div[data-tid='messageBodyContent']",
     "div[data-tid='chat-pane-message']",
+    "div[data-tid='chat-pane-item']",
     "div[role='group'][aria-label]",
 ]
 MESSAGE_SENDER = [
-    "span[data-tid='message-author-name']",
+    "[data-tid='message-author-name']",
     "span[role='button'][data-tid*='author']",
 ]
-MESSAGE_TIMESTAMP = ["time", "span[data-tid='message-timestamp']"]
+MESSAGE_TIMESTAMP = ["time", "[data-tid='message-timestamp']"]
+
+READY_SELECTORS = [
+    "button[data-tid='app-bar-teams']",
+    "button[data-tid='app-bar-chat']",
+    "[data-tid='app-layout-area--main']",
+    "div[data-tid='team-and-channels-list']",
+    "div[data-tid='chat-list']",
+    "div[role='tablist']",
+]
+
+
+async def _wait_until_ready(page, *, timeout_ms: int) -> bool:
+    """Poll until the Teams v2 PWA boots past its loading splash."""
+    import time as _t
+    deadline = _t.monotonic() + timeout_ms / 1000
+    last = 0.0
+    while _t.monotonic() < deadline:
+        for sel in READY_SELECTORS:
+            try:
+                if await page.locator(sel).count() > 0:
+                    await page.wait_for_timeout(2000)
+                    return True
+            except Exception:
+                pass
+        now = _t.monotonic()
+        if now - last > 6:
+            ui.info(SOURCE, f"  · still booting… ({int(deadline - now)}s left)")
+            last = now
+        await page.wait_for_timeout(1500)
+    return False
 
 
 async def scrape(ctx: ScrapeContext) -> ScrapeReport:
@@ -57,25 +95,66 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
         report.errors.append("teams not available for this account type")
         return report
 
+    # Like teams_chat, the Teams v2 PWA stalls headless; launch a visible window
+    # automatically when the shared session is headless.
+    own_session: BrowserSession | None = None
+    browser = ctx.browser
+    if getattr(ctx.browser, "headless", False):
+        ui.info(SOURCE, "Teams needs a visible window — opening one (auto --show)…")
+        try:
+            own_session = BrowserSession(ctx.account_id, headless=False)
+            await own_session.__aenter__()
+            browser = own_session
+        except Exception as e:
+            ui.warn(SOURCE, f"couldn't open a visible window ({e}); using shared session")
+            own_session = None
+
+    try:
+        return await _gather(ctx, browser, report, seen, budget, url)
+    finally:
+        if own_session is not None:
+            with contextlib.suppress(Exception):
+                await own_session.__aexit__(None, None, None)
+
+
+async def _gather(ctx, browser, report, seen, budget, url) -> ScrapeReport:
     ui.step(SOURCE, f"navigating to {url}")
-    page = await ctx.browser.new_page()
+    page = await browser.new_page()
     try:
         await goto_or_fail(page, url)
     except CookiesExpired as e:
         ui.err(SOURCE, "cookies expired — re-run `m365-lake login`")
         report.errors.append(f"cookies_expired: {e}")
+        await page.close()
         return report
 
-    ui.info(SOURCE, "waiting for Teams to render…")
-    await page.wait_for_timeout(8000)
+    ui.info(SOURCE, "waiting for Teams PWA to finish booting (can take 30s+)…")
+    if not await _wait_until_ready(page, timeout_ms=60_000):
+        ui.warn(SOURCE, "Teams never left its loading splash; retry with --show")
+        report.errors.append("teams_not_ready: app stayed on loading splash; try --show")
+        await page.close()
+        return report
 
-    try:
-        tab = page.get_by_role("tab", name=TEAMS_TAB).first
-        if await tab.count():
-            await tab.click(timeout=3000)
-            await page.wait_for_timeout(2000)
-    except Exception:
-        pass
+    # Switch to the Teams rail so teams & channels render.
+    for sel in (
+        "button[data-tid='app-bar-teams']",
+        "button[aria-label*='Teams' i]",
+        "[role='tab'][aria-label*='Teams' i]",
+    ):
+        try:
+            tab = page.locator(sel).first
+            if await tab.count() and await tab.is_visible():
+                await tab.click(timeout=3000)
+                await page.wait_for_timeout(2500)
+                break
+        except Exception:
+            continue
+    else:
+        with contextlib.suppress(Exception):
+            tab = page.get_by_role("tab", name=TEAMS_TAB).first
+            if await tab.count():
+                await tab.click(timeout=3000)
+                await page.wait_for_timeout(2500)
 
     teams = await _collect_teams(page)
     for t in teams:

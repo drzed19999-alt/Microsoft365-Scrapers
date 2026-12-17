@@ -69,6 +69,11 @@ URLS = {
 # Scrapers that only exist for work accounts (auto-skipped for personal MSA).
 WORK_ONLY_SOURCES = {"sharepoint", "teams_channels", "forms", "bookings", "planner"}
 
+# Work-only stub surfaces whose DOM selectors are not yet pinned; skipped on
+# `--source all` so full scrapes don't fail with stub errors, while still
+# runnable explicitly via `--source <name>` to dump DOM for pinning.
+UNPINNED_WORK_SOURCES = {"forms", "bookings", "planner"}
+
 LOGIN_REDIRECT_HOSTS = (
     "login.microsoftonline.com",
     "login.live.com",

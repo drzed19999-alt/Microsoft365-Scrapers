@@ -45,9 +45,14 @@ def is_login_redirect(url: str) -> bool:
 
 
 async def goto_or_fail(page, url: str, *, timeout: int = 60_000) -> None:
-    """Navigate; raise CookiesExpired if we ended up on a sign-in page."""
+    """Navigate; complete silent/tile SSO if bounced through login; raise CookiesExpired if stuck on sign-in."""
     await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
     await page.wait_for_timeout(1500)
+    if is_login_redirect(page.url):
+        if not await complete_sso_tile(page):
+            raise CookiesExpired(
+                f"redirected to sign-in while loading {url} (ended at {page.url})"
+            )
     if is_login_redirect(page.url):
         raise CookiesExpired(
             f"redirected to sign-in while loading {url} (ended at {page.url})"
@@ -140,13 +145,18 @@ async def interactive_login(account_id: str) -> None:
             )
         else:
             tour = (
-                "Sign in with your work/school account, then open EACH of these at\n"
-                "least once (so we collect every host's cookies), then close the\n"
-                "window:\n"
-                "  - Outlook, People, Calendar, OneDrive, SharePoint\n"
-                "  - Teams, Lists, To Do\n"
+                "Sign in with your work/school account (tick 'Stay signed in'),\n"
+                "then open EACH of these at least once (so we collect every\n"
+                "tenant host's cookies), then close the window:\n"
+                "  - https://outlook.office.com/mail/\n"
+                "  - https://outlook.office.com/people/\n"
+                "  - https://outlook.office.com/calendar/\n"
+                "  - https://www.office.com/launch/onedrive?auth=2\n"
+                "  - https://www.office.com/launch/sharepoint?auth=2\n"
+                "  - https://www.office.com/launch/lists?auth=2\n"
+                "  - https://teams.microsoft.com/\n"
+                "  - https://to-do.office.com/tasks/\n"
                 "  - https://m365.cloud.microsoft/chat/   (Copilot)\n"
-                "  - Forms / Bookings / Planner (if you use them)\n"
             )
         print("\n" + tour, flush=True)
         try:
@@ -182,13 +192,19 @@ async def complete_sso_tile(page, *, timeout_ms: int = 20_000) -> bool:
     while _t.monotonic() < deadline:
         if not _on_login(page.url):
             return True
+        # If an interactive credential / MFA input is visible, don't loop — real auth is needed.
+        try:
+            pw_box = page.locator("input[type='password']:visible, #idTxtBx_SAOTCC_OTC:visible")
+            if await pw_box.count() > 0:
+                return False
+        except Exception:
+            pass
         clicked = False
         for sel in (
-            ".tile .table",            # account tile body
-            "div.row.tile",            # the tile row
-            ".tile",                   # whole tile
+            "#tilesHolder .tile:not(#otherTile)",
+            "div.row.tile:not(#otherTile)",
+            ".tile:not(#otherTile) .table",
             "[data-test-id='tile']",
-            "#tilesHolder .tile",
         ):
             try:
                 loc = page.locator(sel).first
@@ -199,18 +215,18 @@ async def complete_sso_tile(page, *, timeout_ms: int = 20_000) -> bool:
             except Exception:
                 continue
         if not clicked:
-            # JS fallback: click the account tile by its email / "Signed in" text.
+            # JS fallback: click the account tile by its email / "Signed in" text (skip "Use another account").
             try:
                 res = await page.evaluate(
                     """() => {
                       const cands = document.querySelectorAll(
                         '.tile, .table.tile, #tilesHolder > div, [role="button"]');
                       for (const t of cands) {
+                        if (t.id === 'otherTile') continue;
                         const txt = (t.innerText || '');
+                        if (/use another account/i.test(txt)) continue;
                         if (/@/.test(txt) || /signed in/i.test(txt)) { t.click(); return true; }
                       }
-                      const f = document.querySelector('.tile');
-                      if (f) { f.click(); return true; }
                       return false;
                     }"""
                 )

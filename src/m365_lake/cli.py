@@ -31,6 +31,7 @@ from m365_lake.config import (
     INGEST_HOST,
     INGEST_PORT,
     INGEST_URL,
+    UNPINNED_WORK_SOURCES,
     WORK_ONLY_SOURCES,
     account_type,
     load_profile,
@@ -187,6 +188,11 @@ def cmd_scrape(args: argparse.Namespace) -> int:
         sources = [s for s in sources if s.replace("-", "_") not in WORK_ONLY_SOURCES]
         for s in skipped:
             ui.warn(s, "skipped: not available for personal Microsoft accounts")
+    elif args.source == "all":
+        skipped = [s for s in sources if s.replace("-", "_") in UNPINNED_WORK_SOURCES]
+        sources = [s for s in sources if s.replace("-", "_") not in UNPINNED_WORK_SOURCES]
+        for s in skipped:
+            ui.info(s, f"skipped on --source all (not yet pinned; run `--source {s}` to dump DOM)")
 
     _ensure_server_running()
     reports = asyncio.run(

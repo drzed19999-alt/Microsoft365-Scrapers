@@ -26,10 +26,19 @@ log = logging.getLogger("m365_lake.scrapers.copilot")
 
 SOURCE = "copilot"
 
-# Pinned against a signed-in copilot.com dump: the left-rail "Recent" list is
-# <a href="/chat/conversation/<uuid>"> whose text is the conversation title.
-CONVO_LINK = "a[href*='/chat/conversation/']"
-_CONVO_ID_RE = re.compile(r"/chat/conversation/([0-9a-f-]+)", re.I)
+# Pinned against a signed-in copilot.com / m365.cloud.microsoft/chat dump:
+# the left-rail "Recent" / "Chats" list uses /chat/conversation/<uuid> or
+# query-param conversation links on BizChat.
+CONVO_LINK = (
+    "a[href*='/chat/conversation/'], "
+    "a[href*='/conversations/'], "
+    "a[href*='conversationId=' i], "
+    "a[href*='chatId=' i]"
+)
+_CONVO_ID_RE = re.compile(
+    r"(?:/chat/conversation/|/conversations/|[?&](?:conversationId|chatId)=)([0-9a-zA-Z_-]+)",
+    re.I,
+)
 
 # Pinned against a signed-in thread dump. Each turn is one
 # [data-testid='m365-chat-llm-web-ui-chat-message'] with a data-message-index;

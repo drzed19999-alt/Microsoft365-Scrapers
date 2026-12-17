@@ -1,0 +1,172 @@
+"""Unit tests for work/business (Entra ID) account routing and scraper helpers.
+
+Runnable with either `pytest` or zero-dependency `python -m unittest`.
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from m365_lake import browser as b_mod
+from m365_lake import cli
+from m365_lake.config import UNPINNED_WORK_SOURCES, save_profile, surface_url
+from m365_lake.scrapers import copilot, onedrive, outlook, sharepoint
+
+
+class BusinessAccountTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._prev_home = os.environ.get("M365_LAKE_HOME")
+        os.environ["M365_LAKE_HOME"] = self._tmp.name
+
+    def tearDown(self) -> None:
+        if self._prev_home is None:
+            os.environ.pop("M365_LAKE_HOME", None)
+        else:
+            os.environ["M365_LAKE_HOME"] = self._prev_home
+        self._tmp.cleanup()
+
+    def test_work_vs_personal_urls(self) -> None:
+        save_profile("acme", account_type="work")
+        save_profile("me", account_type="personal")
+
+        self.assertEqual(surface_url("acme", "outlook"), "https://outlook.office.com/mail/")
+        self.assertEqual(surface_url("acme", "onedrive"), "https://www.office.com/launch/onedrive?auth=2")
+        self.assertEqual(surface_url("acme", "sharepoint"), "https://www.office.com/launch/sharepoint?auth=2")
+        self.assertEqual(surface_url("acme", "teams"), "https://teams.microsoft.com/")
+        self.assertEqual(surface_url("acme", "todo"), "https://to-do.office.com/tasks/")
+        self.assertEqual(surface_url("acme", "copilot"), "https://m365.cloud.microsoft/chat/")
+
+        self.assertIsNone(surface_url("me", "sharepoint"))
+        self.assertEqual(surface_url("me", "todo"), "https://to-do.live.com/tasks/")
+
+    def test_cmd_scrape_work_all_skips_unpinned_stubs(self) -> None:
+        save_profile("acme", display_name="Acme Corp", account_type="work")
+        st = Path(self._tmp.name) / "profiles" / "acme" / "storage_state.json"
+        st.write_text("{}")
+
+        captured: list[str] = []
+
+        async def fake_run(account_id, display, sources, max_items, full, headless):
+            captured.extend(sources)
+            return []
+
+        with patch.object(cli, "_ensure_server_running", lambda: None), patch.object(
+            cli, "_run_sources", fake_run
+        ):
+            rc = cli.main(["scrape", "acme", "--full"])
+            self.assertEqual(rc, 0)
+            self.assertIn("sharepoint", captured)
+            self.assertIn("teams-channels", captured)
+            for stub in UNPINNED_WORK_SOURCES:
+                self.assertNotIn(stub, captured)
+
+            captured.clear()
+            rc2 = cli.main(["scrape", "acme", "--source", "forms"])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(captured, ["forms"])
+
+    def test_goto_or_fail_recovers_via_sso_tile(self) -> None:
+        page = SimpleNamespace(
+            url="https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+            goto=AsyncMock(),
+            wait_for_timeout=AsyncMock(),
+        )
+
+        async def fake_sso(p):
+            p.url = "https://acme-my.sharepoint.com/personal/u/_layouts/15/onedrive.aspx"
+            return True
+
+        with patch.object(b_mod, "complete_sso_tile", side_effect=fake_sso):
+            asyncio.run(b_mod.goto_or_fail(page, "https://www.office.com/launch/onedrive?auth=2"))
+        self.assertIn("sharepoint.com", page.url)
+
+    def test_goto_or_fail_raises_when_sso_tile_fails(self) -> None:
+        page = SimpleNamespace(
+            url="https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+            goto=AsyncMock(),
+            wait_for_timeout=AsyncMock(),
+        )
+        with patch.object(b_mod, "complete_sso_tile", AsyncMock(return_value=False)):
+            with self.assertRaises(b_mod.CookiesExpired):
+                asyncio.run(b_mod.goto_or_fail(page, "https://outlook.office.com/mail/"))
+
+    def test_onedrive_work_never_navigates_to_live_com(self) -> None:
+        visited: list[str] = []
+        page = SimpleNamespace(
+            url="https://acme-my.sharepoint.com/personal/alice_acme_com/_layouts/15/onedrive.aspx?view=1",
+            wait_for_timeout=AsyncMock(),
+        )
+
+        async def fake_goto(url, **kwargs):
+            visited.append(url)
+            page.url = url
+
+        page.goto = fake_goto
+        waits = iter([False, True])
+
+        with patch.object(onedrive, "_click_my_files", AsyncMock(return_value=False)), patch.object(
+            onedrive, "_wait_for_list", AsyncMock(side_effect=lambda *a, **kw: next(waits))
+        ):
+            ok = asyncio.run(onedrive._reach_file_list(page, atype="work"))
+
+        self.assertTrue(ok)
+        self.assertTrue(all("live.com" not in u for u in visited))
+        self.assertEqual(
+            visited,
+            ["https://acme-my.sharepoint.com/personal/alice_acme_com/_layouts/15/onedrive.aspx?view=0"],
+        )
+
+    def test_outlook_folder_name_variants(self) -> None:
+        self.assertEqual(outlook._folder_name("Inbox - 12 items (3 unread)"), "Inbox")
+        self.assertEqual(outlook._folder_name("Sent Items - 0 items"), "Sent Items")
+        self.assertEqual(outlook._folder_name("Inbox - 4 unread"), "Inbox")
+        self.assertEqual(outlook._folder_name("Archive, 25 items"), "Archive")
+        self.assertEqual(outlook._folder_name("Favorites"), "")
+
+    def test_sharepoint_discover_sites_filters_personal_onedrive(self) -> None:
+        class FakePage:
+            async def eval_on_selector_all(self, selector, expr):
+                return [
+                    {
+                        "href": "https://acme.sharepoint.com/sites/Engineering/Shared%20Documents",
+                        "text": "Engineering",
+                    },
+                    {
+                        "href": "https://acme.sharepoint.com/teams/Ops",
+                        "text": "Operations\nPrivate group",
+                    },
+                    {
+                        "href": "https://acme-my.sharepoint.com/personal/alice_acme_com/Documents",
+                        "text": "My OneDrive",
+                    },
+                ]
+
+        sites = asyncio.run(sharepoint._discover_sites(FakePage()))
+        self.assertEqual(
+            sites,
+            [
+                {"url": "https://acme.sharepoint.com/sites/Engineering", "name": "Engineering"},
+                {"url": "https://acme.sharepoint.com/teams/Ops", "name": "Operations"},
+            ],
+        )
+
+    def test_copilot_convo_id_regex_supports_work_and_personal(self) -> None:
+        m1 = copilot._CONVO_ID_RE.search("/chat/conversation/1234-abcd-5678")
+        self.assertIsNotNone(m1)
+        assert m1 is not None
+        self.assertEqual(m1.group(1), "1234-abcd-5678")
+
+        m2 = copilot._CONVO_ID_RE.search("https://m365.cloud.microsoft/chat/?conversationId=thread_99abc")
+        self.assertIsNotNone(m2)
+        assert m2 is not None
+        self.assertEqual(m2.group(1), "thread_99abc")
+
+
+if __name__ == "__main__":
+    unittest.main()

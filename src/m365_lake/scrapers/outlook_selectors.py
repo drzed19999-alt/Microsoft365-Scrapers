@@ -13,11 +13,12 @@ FOLDER_NODE = [
     "div[role='treeitem']",
 ]
 
-# Tree nodes that are section headers / accounts / shortcuts, not real folders.
+#Tree nodes that are section headers / accounts / shortcuts, not real folders.
 # Matched case-insensitively against the parsed folder name.
 FOLDER_SKIP_NAMES = {
     "favourites", "favorites", "folders", "groups", "go to groups",
-    "more", "pinned", "shortcuts",
+    "more", "pinned", "shortcuts", "add favorite", "add favourite",
+    "create new folder", "new folder", "search folders",
 }
 
 SCROLL_LIST = [
@@ -26,12 +27,14 @@ SCROLL_LIST = [
     "div.customScrollBar[aria-label*='message']",
 ]
 
-# Personal outlook.live.com uses role=option with data-convid; everything useful
+# OWA uses role=option with data-convid (conversation view) or data-itemid
+# (individual-message view, common on work tenants); everything useful
 # (sender, subject, date, preview) is in the row's aria-label.
 MESSAGE_ROW = [
     "div[role='option'][data-convid]",
-    "div[role='option'][aria-label]",
-    "div[role='option']",
+    "div[role='option'][data-itemid]",
+    "div[role='region'][aria-label*='Message list' i] div[role='option'][aria-label]",
+    "div[aria-label*='Message list' i] div[role='option'][aria-label]",
 ]
 
 MESSAGE_SUBJECT = [

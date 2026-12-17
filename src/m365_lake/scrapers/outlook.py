@@ -10,6 +10,7 @@ failure clearly rather than silently emitting empty rows.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 
@@ -28,8 +29,8 @@ log = logging.getLogger("m365_lake.scrapers.outlook")
 
 SOURCE = "outlook"
 
-# "Inbox - 1 item (0 unread)" / "Sent Items - 0 items" → folder name before " - ".
-_FOLDER_TITLE_RE = re.compile(r"^(?P<name>.+?)\s+-\s+\d+\s+items?\b")
+# "Inbox - 1 item (0 unread)" / "Sent Items - 0 items" / "Inbox - 3 unread" → folder name.
+_FOLDER_TITLE_RE = re.compile(r"^(?P<name>.+?)(?:\s+-\s+|\s*,\s*)\d+\s+(?:items?|unread)\b", re.I)
 # A date-ish token inside a row aria-label: "Fri 11/12", "11/12/2025", "3:04 PM".
 _DATE_RE = re.compile(
     r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)?\s*\d{1,2}[/\-]\d{1,2}(?:[/\-]\d{2,4})?"
@@ -53,6 +54,7 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
     except CookiesExpired as e:
         ui.err(SOURCE, "cookies expired — re-run `m365-lake login`")
         report.errors.append(f"cookies_expired: {e}")
+        await page.close()
         return report
 
     ui.info(SOURCE, "waiting for folder tree…")
@@ -153,6 +155,43 @@ async def _list_folders(page) -> list[dict]:
             items.append({"id": name, "name": name, "path": name, "_locator": n})
         if items:
             break
+
+    # Fallback for work OWA builds where folder treeitems omit "- N items" in title
+    # and instead expose data-folder-name or plain visible text inside Folder pane.
+    if not items:
+        fallback_sels = (
+            "div[aria-label*='Folder' i] div[role='treeitem']",
+            "nav[aria-label*='Folder' i] div[role='treeitem']",
+            "div[role='tree'] div[role='treeitem'][data-folder-name]",
+        )
+        for sel in fallback_sels:
+            try:
+                nodes = await page.locator(sel).all()
+            except Exception:
+                continue
+            for n in nodes:
+                try:
+                    if not await n.is_visible():
+                        continue
+                    raw = (
+                        (await n.get_attribute("data-folder-name") or "").strip()
+                        or ((await n.inner_text(timeout=500)) or "").splitlines()[0].strip()
+                    )
+                except Exception:
+                    continue
+                # Strip trailing unread count if glued onto the first line.
+                name = re.sub(r"\s+\d+$", "", raw).strip()
+                if not name or name.isdigit():
+                    continue
+                if name.lower() in FOLDER_SKIP_NAMES or "@" in name:
+                    continue
+                if name in seen_keys:
+                    continue
+                seen_keys.add(name)
+                items.append({"id": name, "name": name, "path": name, "_locator": n})
+            if items:
+                break
+
     return items
 
 
@@ -181,48 +220,56 @@ async def _open_folder(page, f: dict) -> None:
     await page.wait_for_timeout(2500)
 
 
+_ROW_CSS = (
+    "div[role='option'][data-convid], "
+    "div[role='option'][data-itemid], "
+    "div[role='region'][aria-label*='Message list' i] div[role='option'][aria-label], "
+    "div[aria-label*='Message list' i] div[role='option'][aria-label]"
+)
+
 # Harvest every currently-rendered message row's id/aria/text in one DOM pass.
-_HARVEST_JS = """() => Array.from(
-    document.querySelectorAll("div[role='option'][data-convid]")
-).map(e => ({
-    id: e.getAttribute('data-convid'),
+_HARVEST_JS = f"""() => Array.from(
+    document.querySelectorAll({ _ROW_CSS!r })
+).map(e => ({{
+    id: e.getAttribute('data-convid') || e.getAttribute('data-itemid') || e.id || '',
     aria: e.getAttribute('aria-label') || '',
     text: e.innerText || ''
-}))"""
+}}))"""
 
 # Scroll the message list's real scroller (an inner overflow:auto ancestor of a
 # row — class-name-independent) down by ~85% of a viewport. Returns true if it
 # actually moved, false at the bottom / if no scroller is found.
-_SCROLL_JS = """() => {
-    const row = document.querySelector("div[role='option'][data-convid]");
+_SCROLL_JS = f"""() => {{
+    const row = document.querySelector({ _ROW_CSS!r });
     let el = row;
-    while (el) {
+    while (el) {{
         const s = getComputedStyle(el);
         if (el.scrollHeight > el.clientHeight + 4 &&
-            ['auto','scroll','overlay'].includes(s.overflowY)) {
+            ['auto','scroll','overlay'].includes(s.overflowY)) {{
             const before = el.scrollTop;
             el.scrollTop = Math.min(el.scrollTop + el.clientHeight * 0.85,
                                     el.scrollHeight);
             return el.scrollTop > before + 1;
-        }
+        }}
         el = el.parentElement;
-    }
+    }}
     return false;
-}"""
+}}"""
 
 
 async def _iterate_rows(page, *, limit: int | None) -> list[dict]:
     """Collect every message in the open folder.
 
-    outlook.live.com virtualizes the list — only ~6-9 rows exist in the DOM at
-    once and recycle as you scroll — so we harvest the rendered rows on each
-    step (deduped by data-convid) while scrolling the list to the bottom, rather
-    than reading once at the end. Row content comes from the aria-label (sender,
-    subject, date, preview); the inner markup is obfuscated.
+    OWA virtualizes the list — only ~6-9 rows exist in the DOM at once and
+    recycle as you scroll — so we harvest rendered rows on each step (deduped
+    by data-convid / data-itemid / aria digest) while scrolling to the bottom.
     """
-    if not await page.locator(MESSAGE_ROW[0]).count():
-        # No role=option rows: either an empty folder or a differently-rendered
-        # (work OWA) list we don't pin here.
+    has_rows = False
+    for sel in MESSAGE_ROW:
+        if await page.locator(sel).count():
+            has_rows = True
+            break
+    if not has_rows:
         return []
 
     collected: dict[str, dict] = {}
@@ -234,7 +281,10 @@ async def _iterate_rows(page, *, limit: int | None) -> list[dict]:
             batch = []
         new = 0
         for d in batch:
+            aria = (d.get("aria") or "").strip()
             cid = (d.get("id") or "").strip()
+            if not cid and aria:
+                cid = hashlib.sha1(aria.encode("utf-8", errors="replace")).hexdigest()[:20]
             if not cid or cid in collected:
                 continue
             collected[cid] = d

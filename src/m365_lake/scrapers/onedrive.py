@@ -35,12 +35,26 @@ ROW_SELECTORS = [
 ]
 
 # The filename cell. Data rows carry it as role=rowheader; the column-header row
-# carries it as role=columnheader (title="Name"). Requiring the rowheader form is
-# what cleanly excludes the header — the selection-checkbox does NOT, because the
-# header's "Select all rows" checkbox shares data-automationid="selection-checkbox".
-NAME_CELL = "[data-automationid='field-LinkFilename']"
-NAME_CELL_DATA = f"[role='rowheader'][data-automationid='field-LinkFilename']"
-NAME_TEXT = f"{NAME_CELL_DATA} span[data-id='heroField'], {NAME_CELL_DATA} span[title], {NAME_CELL_DATA} span"
+# carries it as role=columnheader (title="Name"). Business OneDrive (SharePoint
+# Online) uses either field-LinkFilename (modern spartan) or FieldRenderer-name.
+NAME_CELL = (
+    "[data-automationid='field-LinkFilename'], "
+    "[data-automationid='FieldRenderer-name'], "
+    "[data-automationid='FieldRender-name']"
+)
+NAME_CELL_DATA = (
+    "[role='rowheader'][data-automationid='field-LinkFilename'], "
+    "[role='gridcell'] [data-automationid='FieldRenderer-name'], "
+    "[role='rowheader'] [data-automationid='FieldRenderer-name'], "
+    "[data-automationid='FieldRender-name']"
+)
+NAME_TEXT = (
+    "[role='rowheader'][data-automationid='field-LinkFilename'] span[data-id='heroField'], "
+    "[role='rowheader'][data-automationid='field-LinkFilename'] span[title], "
+    "[role='rowheader'][data-automationid='field-LinkFilename'] span, "
+    "[data-automationid='FieldRenderer-name'], "
+    "a[data-automationid='FieldRender-name']"
+)
 ICON_IMG = "[data-automationid='field-DocIcon'] img"
 SELECTION_CHECKBOX = "input[data-automationid='selection-checkbox']"
 MORE_ACTIONS = "button[data-automationid='moreActionsHeroField']"
@@ -84,7 +98,8 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
     # Personal OneDrive sometimes lands on the marketing site (no host-specific
     # cookies yet) or on the dashboard / Home view (needs to be driven into the
     # "My files" file list, which the ?v=browse URL does not always open to).
-    if account_type(ctx.account_id) == "personal":
+    atype = account_type(ctx.account_id)
+    if atype == "personal":
         await _bounce_if_marketing(page)
         if _landed_on_marketing(page.url):
             msg = (
@@ -101,7 +116,7 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
 
     ui.info(SOURCE, f"on {page.url}")
     ui.info(SOURCE, "reaching the file list…")
-    ready = await _reach_file_list(page)
+    ready = await _reach_file_list(page, atype=atype)
     if not ready:
         ui.warn(SOURCE, "file list never rendered; current page: " + page.url)
 
@@ -244,7 +259,10 @@ async def _bounce_if_marketing(page) -> None:
 async def _click_my_files(page) -> bool:
     """Click 'My files' in the left rail if present. Returns True if clicked."""
     for selector in (
+        "a[data-automationid='MyFiles']",
+        "button[data-automationid='MyFiles']",
         "a[aria-label*='My files']",
+        "a[href*='view=0']",
         "a:has-text('My files')",
         "button:has-text('My files')",
         "div[role='menuitem']:has-text('My files')",
@@ -262,31 +280,59 @@ async def _click_my_files(page) -> bool:
     return False
 
 
-async def _reach_file_list(page) -> bool:
-    """Get to the rendered 'My files' grid, however personal OneDrive landed.
+async def _reach_file_list(page, *, atype: str = "work") -> bool:
+    """Get to the rendered 'My files' grid for either work or personal OneDrive.
 
-    ?v=browse sometimes opens the Home dashboard instead of the file list, so a
-    single 'My files' click is unreliable. We try, in turn: the current page,
-    then the ?id=root and ?v=browse deep links — clicking 'My files' each time —
-    and succeed as soon as real filename cells render.
+    For personal accounts, ?v=browse sometimes opens the Home dashboard, so we
+    fall back across onedrive.live.com deep links. For work accounts (OneDrive
+    for Business on <tenant>-my.sharepoint.com), we NEVER navigate to live.com;
+    instead we wait for the office.com launcher redirect to settle onto
+    onedrive.aspx, click 'My files', and fall back to `?view=0` on the tenant
+    onedrive.aspx host if it landed on the Home view (`?view=1`).
     """
-    plans = (
-        None,  # whatever we're already on
-        "https://onedrive.live.com/?id=root",
-        "https://onedrive.live.com/?v=browse",
-        "https://onedrive.live.com/?id=root&qt=allmyfiles",
-    )
-    for i, url in enumerate(plans):
-        if url is not None:
-            ui.info(SOURCE, f"  · file list not up yet; navigating {url}")
-            try:
-                await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
-                await page.wait_for_timeout(2500)
-            except Exception as e:
-                ui.warn(SOURCE, f"  ↳ nav failed: {e}")
-                continue
-        await _click_my_files(page)
-        if await _wait_for_list(page, timeout_ms=18_000):
+    if atype == "personal":
+        plans: tuple[str | None, ...] = (
+            None,
+            "https://onedrive.live.com/?id=root",
+            "https://onedrive.live.com/?v=browse",
+            "https://onedrive.live.com/?id=root&qt=allmyfiles",
+        )
+        for url in plans:
+            if url is not None:
+                ui.info(SOURCE, f"  · file list not up yet; navigating {url}")
+                try:
+                    await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+                    await page.wait_for_timeout(2500)
+                except Exception as e:
+                    ui.warn(SOURCE, f"  ↳ nav failed: {e}")
+                    continue
+            await _click_my_files(page)
+            if await _wait_for_list(page, timeout_ms=18_000):
+                return True
+        return False
+
+    # Work / OneDrive for Business: allow time for office.com/launch/onedrive redirect.
+    for _ in range(10):
+        if "sharepoint.com" in page.url or "cloud.microsoft" in page.url:
+            break
+        await page.wait_for_timeout(1500)
+
+    await _click_my_files(page)
+    if await _wait_for_list(page, timeout_ms=25_000):
+        return True
+
+    # If on <tenant>-my.sharepoint.com/.../onedrive.aspx (e.g. Home view), force view=0 ("My files").
+    m = re.match(r"(https?://[^/?#]+/personal/[^/?#]+/_layouts/15/onedrive\.aspx)", page.url, re.I)
+    if m:
+        my_files_url = f"{m.group(1)}?view=0"
+        ui.info(SOURCE, f"  · forcing OneDrive for Business 'My files' view: {my_files_url}")
+        try:
+            await page.goto(my_files_url, wait_until="domcontentloaded", timeout=30_000)
+            await page.wait_for_timeout(2500)
+        except Exception as e:
+            ui.warn(SOURCE, f"  ↳ nav failed: {e}")
+            return False
+        if await _wait_for_list(page, timeout_ms=20_000):
             return True
     return False
 
@@ -316,18 +362,21 @@ async def _list_entries(page) -> list[dict]:
             for i in range(n):
                 row = rows.nth(i)
                 try:
-                    # Real data rows have a rowheader name cell; the column-header
-                    # row has a columnheader instead, so this drops "Name".
+                    # Real data rows have a data name cell; the column-header row
+                    # has role=columnheader instead, so this drops "Name".
                     if await row.locator(NAME_CELL_DATA).count() == 0:
                         continue
-                    row_key = await row.get_attribute("data-automationid")
+                    row_key = (
+                        await row.get_attribute("data-automationid")
+                        or await row.get_attribute("data-selection-index")
+                    )
                     name = await _row_name(row)
-                    if not name or not row_key:
+                    if not name or row_key is None:
                         continue
                     is_folder = await _row_is_folder(row, name)
                 except Exception:
                     continue
-                out.append({"name": name, "is_folder": is_folder, "row_key": row_key})
+                out.append({"name": name, "is_folder": is_folder, "row_key": str(row_key)})
             if len(out) > best[0]:
                 best = (len(out), out, sel)
         except Exception:
@@ -338,8 +387,14 @@ async def _list_entries(page) -> list[dict]:
 
 
 async def _row_name(row) -> str:
-    # Preferred: the hero filename span's text or title.
-    for sel in ("span[data-id='heroField']", f"{NAME_CELL} span[title]", f"{NAME_CELL} span"):
+    # Preferred: the hero filename span's text or title, or FieldRenderer-name button/link.
+    for sel in (
+        "span[data-id='heroField']",
+        "[data-automationid='FieldRenderer-name']",
+        "a[data-automationid='FieldRender-name']",
+        "[data-automationid='field-LinkFilename'] span[title]",
+        "[data-automationid='field-LinkFilename'] span",
+    ):
         try:
             el = row.locator(sel).first
             if await el.count():
@@ -408,7 +463,10 @@ async def _download_row(page, row_key: str, account_id: str) -> dict | None:
     is what caused the near-identical ~1 MB "downloads" earlier). We re-locate the
     row by its stable data-automationid so a reordered grid can't desync us.
     """
-    row = page.locator(f"div[role='row'][data-automationid='{row_key}']").first
+    row = page.locator(
+        f"div[role='row'][data-automationid='{row_key}'], "
+        f"div[role='row'][data-selection-index='{row_key}']"
+    ).first
     if await row.count() == 0:
         log.debug("row %s vanished before download", row_key)
         return None

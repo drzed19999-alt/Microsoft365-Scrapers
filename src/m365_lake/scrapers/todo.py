@@ -179,9 +179,9 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
             dump.write_text(await page.content(), encoding="utf-8", errors="replace")
         except Exception:
             pass
-        msg = ("To Do isn't signed in on this session. Re-run `m365-lake login`, "
-               "open https://to-do.live.com/tasks/, sign in (password is fine — "
-               "pick 'Sign-in options' to skip the passkey), then scrape again.")
+        msg = (f"To Do isn't signed in on this session. Re-run `m365-lake login`, "
+               f"open {url}, sign in (password is fine — "
+               f"pick 'Sign-in options' to skip the passkey), then scrape again.")
         ui.warn(SOURCE, msg)
         report.errors.append("todo_not_authenticated: " + msg)
         await page.close()
