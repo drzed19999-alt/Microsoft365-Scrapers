@@ -29,9 +29,9 @@ function Test-Python311 {
         $exe = $c[0]
         if (Get-Command $exe -ErrorAction SilentlyContinue) {
             $a = @(); if ($c.Count -gt 1) { $a += $c[1..($c.Count-1)] }
-            $a += @('-c', 'import sys;print("%d.%d"%sys.version_info[:2])')
-            try { $v = & $exe @a 2>$null } catch { continue }
-            if ($v -match '^\s*(\d+)\.(\d+)' -and [int]$Matches[1] -eq 3 -and [int]$Matches[2] -ge 11) {
+            $a += @('--version')
+            try { $v = (& $exe @a 2>&1) -join ' ' } catch { continue }
+            if ($v -match 'Python\s+(\d+)\.(\d+)' -and [int]$Matches[1] -eq 3 -and [int]$Matches[2] -ge 11) {
                 return $true
             }
         }
