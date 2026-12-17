@@ -1,0 +1,89 @@
+<#
+    M365 Lake - bare-machine bootstrap.
+
+    For a FRESH Windows box (e.g. a new RDP) that has NO git and NO Python.
+    Run it as Administrator:
+
+        cd $env:USERPROFILE
+        irm https://raw.githubusercontent.com/drzed19999-alt/Microsoft365-Scrapers/main/bootstrap.ps1 -OutFile bootstrap.ps1
+        powershell -ExecutionPolicy Bypass -File .\bootstrap.ps1
+
+    It installs Python 3.12 if needed, downloads the project (no git required),
+    and runs setup.ps1. Idempotent - safe to re-run. It does NOT sign you in;
+    do that afterwards with `m365-lake login` (setup.ps1 prints the steps).
+#>
+[CmdletBinding()]
+param(
+    [string]$Dest   = (Join-Path $env:USERPROFILE 'Microsoft365-Scrapers'),
+    [string]$ZipUrl = 'https://github.com/drzed19999-alt/Microsoft365-Scrapers/archive/refs/heads/main.zip'
+)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+function Write-Step($m) { Write-Host "`n==> $m" -ForegroundColor Cyan }
+
+function Test-Python311 {
+    foreach ($c in @(@('py','-3'), @('python'), @('python3'))) {
+        $exe = $c[0]
+        if (Get-Command $exe -ErrorAction SilentlyContinue) {
+            $a = @(); if ($c.Count -gt 1) { $a += $c[1..($c.Count-1)] }
+            $a += @('-c', 'import sys;print("%d.%d"%sys.version_info[:2])')
+            try { $v = & $exe @a 2>$null } catch { continue }
+            if ($v -match '^\s*(\d+)\.(\d+)' -and [int]$Matches[1] -eq 3 -and [int]$Matches[2] -ge 11) {
+                return $true
+            }
+        }
+    }
+    return $false
+}
+
+function Install-Python {
+    Write-Step 'Installing Python 3.12'
+    if (Get-Command winget -ErrorAction SilentlyContinue) {
+        winget install --id Python.Python.3.12 -e --source winget `
+            --accept-source-agreements --accept-package-agreements
+    } else {
+        $url = 'https://www.python.org/ftp/python/3.12.7/python-3.12.7-amd64.exe'
+        $out = Join-Path $env:TEMP 'python-3.12.7-amd64.exe'
+        Write-Host "    winget not found; downloading $url"
+        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $out
+        Write-Host '    running silent install (all users, add to PATH)'
+        Start-Process -FilePath $out -Wait -ArgumentList `
+            '/quiet','InstallAllUsers=1','PrependPath=1','Include_pip=1','Include_launcher=1'
+    }
+    # Refresh PATH for the current session so python resolves immediately.
+    $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' +
+                [Environment]::GetEnvironmentVariable('Path','User')
+}
+
+# --- 1. Python ------------------------------------------------------------
+Write-Step 'Checking for Python 3.11+'
+if (Test-Python311) {
+    Write-Host '    Python 3.11+ already present' -ForegroundColor Green
+} else {
+    Install-Python
+    if (-not (Test-Python311)) {
+        throw 'Python installed but not on PATH yet. Close this window, open a NEW PowerShell, and re-run this script.'
+    }
+}
+
+# --- 2. Download the project (no git needed) ------------------------------
+Write-Step "Downloading project to $Dest"
+$zip = Join-Path $env:TEMP 'm365lake.zip'
+Invoke-WebRequest -UseBasicParsing -Uri $ZipUrl -OutFile $zip
+$tmp = Join-Path $env:TEMP ('m365lake_' + [guid]::NewGuid().ToString('N'))
+Expand-Archive -Path $zip -DestinationPath $tmp -Force
+$inner = Get-ChildItem -Path $tmp -Directory | Select-Object -First 1
+New-Item -ItemType Directory -Force -Path $Dest | Out-Null
+Copy-Item -Path (Join-Path $inner.FullName '*') -Destination $Dest -Recurse -Force
+Remove-Item $tmp -Recurse -Force
+Remove-Item $zip -Force
+Write-Host "    extracted into $Dest" -ForegroundColor Green
+
+# --- 3. Hand off to setup.ps1 ---------------------------------------------
+Write-Step 'Running setup.ps1'
+& powershell -ExecutionPolicy Bypass -File (Join-Path $Dest 'setup.ps1')
+
+Write-Host "`nBootstrap finished. Project is in: $Dest" -ForegroundColor Green
