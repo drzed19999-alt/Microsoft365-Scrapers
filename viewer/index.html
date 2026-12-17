@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>OUTLAWS · M365 Lake</title>
+<link rel="stylesheet" href="/app.css" />
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='24' fill='%23F2B705'/><text x='50' y='72' font-size='64' font-family='Georgia,serif' font-weight='bold' text-anchor='middle' fill='%23111'>$</text></svg>" />
+</head>
+<body>
+<header class="topbar">
+  <div class="brand" id="brand-home" role="button" tabindex="0" title="Overview">
+    <span class="brand-badge" aria-hidden="true">
+      <svg viewBox="0 0 100 100"><rect x="4" y="4" width="92" height="92" rx="22"/><text x="50" y="73" text-anchor="middle">$</text></svg>
+    </span>
+    <span class="brand-word">OUTLAWS</span>
+    <span class="brand-sub">M365&nbsp;Lake</span>
+  </div>
+
+  <label class="account-picker">
+    <span class="sr-only">Company</span>
+    <select id="account-select" aria-label="Company"></select>
+  </label>
+
+  <div class="searchwrap">
+    <span class="search-ico" data-icon="search"></span>
+    <input id="search" type="search" placeholder="Search subject, sender, body…   ( / )" autocomplete="off" />
+    <label class="scope-toggle" title="Search across every source">
+      <input type="checkbox" id="search-all" /> <span>all sources</span>
+    </label>
+  </div>
+
+  <button id="refresh" class="icon-btn" title="Refresh now"><span data-icon="refresh"></span></button>
+</header>
+
+<nav id="source-tabs" class="source-tabs" aria-label="Sources"></nav>
+
+<main>
+  <aside id="folders" class="folders" aria-label="Folders"><div class="loading">Loading…</div></aside>
+  <section id="items" class="items" aria-label="Items"><div class="loading">Pick a company to begin.</div></section>
+  <section id="reading" class="reading" aria-label="Reading pane"></section>
+</main>
+
+<script src="/app.js" type="module"></script>
+</body>
+</html>

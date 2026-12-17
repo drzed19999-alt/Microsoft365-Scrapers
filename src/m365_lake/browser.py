@@ -1,0 +1,273 @@
+"""Shared Playwright plumbing used by every DOM scraper.
+
+A Browser is launched once per scrape invocation and reused across sources;
+every scraper opens its own page inside the same context so cookies carry
+across (SharePoint, Outlook, Teams all share the same auth cookies).
+
+Session state is persisted to profiles/<account>/storage_state.json. A failing
+sign-in redirect raises CookiesExpired, which the CLI surfaces as a hint to
+re-run `m365-lake login <company>`.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from pathlib import Path
+from types import TracebackType
+from typing import Any
+
+from m365_lake.config import LOGIN_REDIRECT_HOSTS, URLS, account_type, paths
+
+log = logging.getLogger("m365_lake.browser")
+
+
+class PlaywrightMissing(RuntimeError):
+    """playwright is not installed or Chromium was never downloaded."""
+
+
+class CookiesExpired(RuntimeError):
+    """Session cookies no longer satisfy Microsoft's auth gates."""
+
+
+def _playwright():
+    try:
+        from playwright.async_api import async_playwright
+    except ImportError as e:
+        raise PlaywrightMissing(
+            "Playwright not installed. Run: pip install playwright && playwright install chromium"
+        ) from e
+    return async_playwright
+
+
+def is_login_redirect(url: str) -> bool:
+    return any(host in url for host in LOGIN_REDIRECT_HOSTS) or "/login" in url
+
+
+async def goto_or_fail(page, url: str, *, timeout: int = 60_000) -> None:
+    """Navigate; raise CookiesExpired if we ended up on a sign-in page."""
+    await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+    await page.wait_for_timeout(1500)
+    if is_login_redirect(page.url):
+        raise CookiesExpired(
+            f"redirected to sign-in while loading {url} (ended at {page.url})"
+        )
+
+
+class BrowserSession:
+    """Context manager: Chromium + a context bound to storage_state.json."""
+
+    def __init__(self, account_id: str, *, headless: bool = True) -> None:
+        self.account_id = account_id
+        self.account_type = account_type(account_id)
+        self.headless = headless
+        self._pw = None
+        self._browser = None
+        self._context = None
+
+    async def __aenter__(self) -> "BrowserSession":
+        self._pw = await _playwright()().start()
+        self._browser = await self._pw.chromium.launch(headless=self.headless)
+        state = paths().storage_state(self.account_id)
+        state.parent.mkdir(parents=True, exist_ok=True)
+        downloads = paths().downloads(self.account_id)
+        downloads.mkdir(parents=True, exist_ok=True)
+        self._context = await self._browser.new_context(
+            storage_state=str(state) if state.is_file() else None,
+            viewport={"width": 1366, "height": 900},
+            accept_downloads=True,
+        )
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        if self._context is not None:
+            with contextlib.suppress(Exception):
+                await self._context.storage_state(
+                    path=str(paths().storage_state(self.account_id))
+                )
+            await self._context.close()
+        if self._browser is not None:
+            await self._browser.close()
+        if self._pw is not None:
+            await self._pw.stop()
+
+    @property
+    def context(self):
+        assert self._context is not None, "BrowserSession not entered"
+        return self._context
+
+    async def new_page(self):
+        return await self.context.new_page()
+
+
+async def interactive_login(account_id: str) -> None:
+    """Open a window; the user signs in; cookies are saved on window close."""
+    state_path = paths().storage_state(account_id)
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+
+    atype = account_type(account_id)
+    login_url = URLS[atype]["login"]
+
+    async_playwright = _playwright()
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=False)
+        ctx = await browser.new_context(
+            storage_state=str(state_path) if state_path.is_file() else None,
+            viewport={"width": 1280, "height": 900},
+            accept_downloads=True,
+        )
+        page = await ctx.new_page()
+        await page.goto(login_url)
+        if atype == "personal":
+            tour = (
+                "Sign in with your personal Microsoft account, then open EACH of\n"
+                "these at least once (so we collect every host's cookies):\n"
+                "  - https://outlook.live.com/mail/\n"
+                "  - https://outlook.live.com/people/\n"
+                "  - https://outlook.live.com/calendar/\n"
+                "  - https://onedrive.live.com/\n"
+                "  - https://lists.live.com/\n"
+                "  - https://teams.live.com/        (Teams for personal)\n"
+                "  - https://to-do.office.com/tasks/  (sign in if prompted)\n"
+                "  - https://copilot.microsoft.com/   (sign in if prompted)\n"
+                "then close the window. To Do and Copilot need their own sign-in,\n"
+                "so don't skip them if you want those scraped.\n"
+            )
+        else:
+            tour = (
+                "Sign in with your work/school account, then open EACH of these at\n"
+                "least once (so we collect every host's cookies), then close the\n"
+                "window:\n"
+                "  - Outlook, People, Calendar, OneDrive, SharePoint\n"
+                "  - Teams, Lists, To Do\n"
+                "  - https://m365.cloud.microsoft/chat/   (Copilot)\n"
+                "  - Forms / Bookings / Planner (if you use them)\n"
+            )
+        print("\n" + tour, flush=True)
+        try:
+            await page.wait_for_event("close", timeout=0)
+        except Exception:
+            pass
+        with contextlib.suppress(Exception):
+            await ctx.storage_state(path=str(state_path))
+        await browser.close()
+
+
+async def complete_sso_tile(page, *, timeout_ms: int = 20_000) -> bool:
+    """Finish a Microsoft "pick an account" / session-tile sign-in.
+
+    Some services (to-do.office.com, office.com) bounce a logged-in MSA through
+    login.microsoftonline.com's convergence page that shows the account already
+    ("We found an account you can use here") but needs the tile clicked to mint
+    that service's token. We click it and wait to land back off the login host.
+
+    Returns True if, after this, we're no longer on a login host.
+    """
+    import time as _t
+
+    def _on_login(url: str) -> bool:
+        return any(h in url for h in LOGIN_REDIRECT_HOSTS)
+
+    # Give a late JS redirect a moment to settle onto the login page.
+    await page.wait_for_timeout(1500)
+    if not _on_login(page.url) and await page.locator("#NewSessionTitle, .tile").count() == 0:
+        return not _on_login(page.url)
+
+    deadline = _t.monotonic() + timeout_ms / 1000
+    while _t.monotonic() < deadline:
+        if not _on_login(page.url):
+            return True
+        clicked = False
+        for sel in (
+            ".tile .table",            # account tile body
+            "div.row.tile",            # the tile row
+            ".tile",                   # whole tile
+            "[data-test-id='tile']",
+            "#tilesHolder .tile",
+        ):
+            try:
+                loc = page.locator(sel).first
+                if await loc.count() and await loc.is_visible():
+                    await loc.click(timeout=3000)
+                    clicked = True
+                    break
+            except Exception:
+                continue
+        if not clicked:
+            # JS fallback: click the account tile by its email / "Signed in" text.
+            try:
+                res = await page.evaluate(
+                    """() => {
+                      const cands = document.querySelectorAll(
+                        '.tile, .table.tile, #tilesHolder > div, [role="button"]');
+                      for (const t of cands) {
+                        const txt = (t.innerText || '');
+                        if (/@/.test(txt) || /signed in/i.test(txt)) { t.click(); return true; }
+                      }
+                      const f = document.querySelector('.tile');
+                      if (f) { f.click(); return true; }
+                      return false;
+                    }"""
+                )
+                clicked = bool(res)
+            except Exception:
+                pass
+        # Wait for navigation off the login host.
+        try:
+            await page.wait_for_url(
+                lambda u: not _on_login(u), timeout=6000
+            )
+            return True
+        except Exception:
+            pass
+        if not clicked:
+            # Nothing to click and still on login → needs real interactive auth.
+            break
+        await page.wait_for_timeout(800)
+    return not _on_login(page.url)
+
+
+async def safe_text(locator, timeout_ms: int = 2000) -> str:
+    try:
+        return (await locator.first.inner_text(timeout=timeout_ms)).strip()
+    except Exception:
+        return ""
+
+
+async def scroll_until_stable(page, selector: str, *, max_loops: int = 25, idle_ms: int = 1200) -> int:
+    """Scroll a scrollable list until its child count stops growing.
+
+    Returns the final count. Many M365 surfaces are virtualized; this is how we
+    coax them to lay out more rows.
+    """
+    last = -1
+    for _ in range(max_loops):
+        count = await page.locator(selector).count()
+        if count == last:
+            break
+        last = count
+        try:
+            await page.locator(selector).last.scroll_into_view_if_needed(timeout=2000)
+        except Exception:
+            pass
+        await page.wait_for_timeout(idle_ms)
+    return max(last, 0)
+
+
+async def download_to_blob(page, trigger, *, ingest_client, account_id: str) -> dict | None:
+    """Hand a clicked-download event to the ingest server as a blob."""
+    try:
+        async with page.expect_download(timeout=30_000) as dl_info:
+            await trigger()
+        download = await dl_info.value
+    except Exception as e:
+        log.warning("download failed: %s", e)
+        return None
+    tmp = paths().downloads(account_id) / download.suggested_filename
+    await download.save_as(str(tmp))
+    return {"path": tmp, "filename": download.suggested_filename}

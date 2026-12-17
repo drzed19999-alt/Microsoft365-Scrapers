@@ -1,0 +1,32 @@
+# --- Python ---
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# --- Playwright ---
+# browsers are installed per-machine via `playwright install chromium`
+ms-playwright/
+
+# --- M365 Lake data / secrets ---
+# The data lake normally lives in ~/.m365-lake (outside the repo). These rules
+# are a safety net in case anyone points M365_LAKE_HOME inside the project or
+# copies a profile in. NEVER commit signed-in cookies or scraped data.
+.m365-lake/
+**/storage_state.json
+**/profile.json
+*.db
+blobs/
+profiles/
+
+# --- editor / OS ---
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

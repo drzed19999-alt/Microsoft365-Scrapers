@@ -1,0 +1,516 @@
+"""OneDrive DOM scraper.
+
+Works against both business OneDrive (SPFx file list) and personal OneDrive
+(onedrive.live.com, which uses a completely different React UI). Each row gets
+clicked, then the toolbar Download command is used to pull the file.
+
+Narration goes through m365_lake.log_ui so you can watch what happens.
+"""
+from __future__ import annotations
+
+import base64
+import logging
+import re
+from pathlib import Path
+
+from m365_lake import log_ui as ui
+from m365_lake.browser import CookiesExpired, goto_or_fail, scroll_until_stable
+from m365_lake.config import account_type, paths, surface_url
+
+from .base import ScrapeContext, ScrapeReport
+
+log = logging.getLogger("m365_lake.scrapers.onedrive")
+
+SOURCE = "onedrive"
+
+# Exact selectors confirmed from a live onedrive.live.com ("My files") DOM.
+# The list is an odsp "spartan" DetailsList: a role=grid with one role=row per
+# item, data-automationid="row-<n>". The name lives in a rowheader cell under
+# data-automationid="field-LinkFilename"; the type icon (file ext vs folder) is
+# an <img aria-label> inside the field-DocIcon cell.
+ROW_SELECTORS = [
+    "div[role='row'][data-automationid^='row-']",
+    "div[role='row'][data-selection-index]",
+    "div[role='row']",
+]
+
+# The filename cell. Data rows carry it as role=rowheader; the column-header row
+# carries it as role=columnheader (title="Name"). Requiring the rowheader form is
+# what cleanly excludes the header — the selection-checkbox does NOT, because the
+# header's "Select all rows" checkbox shares data-automationid="selection-checkbox".
+NAME_CELL = "[data-automationid='field-LinkFilename']"
+NAME_CELL_DATA = f"[role='rowheader'][data-automationid='field-LinkFilename']"
+NAME_TEXT = f"{NAME_CELL_DATA} span[data-id='heroField'], {NAME_CELL_DATA} span[title], {NAME_CELL_DATA} span"
+ICON_IMG = "[data-automationid='field-DocIcon'] img"
+SELECTION_CHECKBOX = "input[data-automationid='selection-checkbox']"
+MORE_ACTIONS = "button[data-automationid='moreActionsHeroField']"
+
+# Toolbar Download command (only present once a row is selected).
+COMMAND_DOWNLOAD = [
+    "button[data-automationid='download']",
+    "button[name='Download']",
+    "button[aria-label='Download']",
+    "button[aria-label^='Download']",
+    "button:has-text('Download')",
+    "div[role='menuitem']:has-text('Download')",
+    "button[role='menuitem']:has-text('Download')",
+]
+
+# aria-label substrings on the type icon that mean "folder" (localized variants).
+FOLDER_ICON_MARKERS = ("folder", "dossier", "carpeta", "ordner", "cartella")
+
+
+async def scrape(ctx: ScrapeContext) -> ScrapeReport:
+    report = ScrapeReport(source=SOURCE)
+    seen = await ctx.ingest.seen_ids(ctx.account_id, SOURCE) if not ctx.full else set()
+    budget = ctx.max_items
+
+    url = surface_url(ctx.account_id, "onedrive")
+    if not url:
+        ui.err(SOURCE, "no landing url for this account type")
+        report.errors.append("onedrive not available for this account type")
+        return report
+
+    ui.step(SOURCE, f"navigating to {url}")
+    page = await ctx.browser.new_page()
+    try:
+        await goto_or_fail(page, url)
+    except CookiesExpired as e:
+        ui.err(SOURCE, "cookies expired — re-run `m365-lake login`")
+        report.errors.append(f"cookies_expired: {e}")
+        await page.close()
+        return report
+
+    # Personal OneDrive sometimes lands on the marketing site (no host-specific
+    # cookies yet) or on the dashboard / Home view (needs to be driven into the
+    # "My files" file list, which the ?v=browse URL does not always open to).
+    if account_type(ctx.account_id) == "personal":
+        await _bounce_if_marketing(page)
+        if _landed_on_marketing(page.url):
+            msg = (
+                "landed on the OneDrive marketing page — your saved session has "
+                "no onedrive.live.com cookies. Re-run `m365-lake login acme "
+                "--personal` and this time open https://onedrive.live.com/ in "
+                "the browser window (sign in, let the file list load) before "
+                "closing it."
+            )
+            ui.err(SOURCE, msg)
+            report.errors.append(msg)
+            await page.close()
+            return report
+
+    ui.info(SOURCE, f"on {page.url}")
+    ui.info(SOURCE, "reaching the file list…")
+    ready = await _reach_file_list(page)
+    if not ready:
+        ui.warn(SOURCE, "file list never rendered; current page: " + page.url)
+
+    await ctx.ingest.post_folder({
+        "account_id": ctx.account_id,
+        "display_name": ctx.display_name,
+        "source": SOURCE,
+        "folder_id": "root",
+        "name": "My files",
+        "full_path": "/",
+    })
+
+    entries = await _list_entries(page)
+    if not entries:
+        ui.warn(SOURCE, "no rows found — saving DOM dump for inspection")
+        await _dump_dom(page, ctx.account_id)
+        report.errors.append(
+            "no rows found; DOM dump saved to "
+            f"{paths().logs / f'{ctx.account_id}-onedrive-dom.html'}"
+        )
+        await page.close()
+        return report
+
+    ui.ok(SOURCE, f"root level: {len(entries)} entries")
+
+    async for entry in _walk_entries(page, entries, path="/", folder_id="root"):
+        if budget is not None and budget <= 0:
+            break
+        if entry["is_folder"]:
+            ui.info(SOURCE, f"folder: {entry['path']}")
+            await ctx.ingest.post_folder({
+                "account_id": ctx.account_id,
+                "display_name": ctx.display_name,
+                "source": SOURCE,
+                "folder_id": entry["path"],
+                "name": entry["name"],
+                "full_path": entry["path"],
+            })
+            continue
+
+        iid = entry["path"]
+        if iid in seen:
+            ui.info(SOURCE, f"  · seen: {entry['name']}")
+            report.items_skipped += 1
+            continue
+
+        ui.step(SOURCE, f"downloading: {entry['name']}")
+        atts_payload: list[dict] = []
+        try:
+            payload = await _download_row(page, entry["row_key"], ctx.account_id)
+            if payload:
+                atts_payload.append(payload)
+                report.attachments += 1
+                report.bytes_downloaded += payload["byte_size"]
+                ui.ok(SOURCE, f"  ↳ {payload['byte_size']} bytes → blob")
+            else:
+                ui.warn(SOURCE, f"  ↳ no download produced for {entry['name']}")
+        except Exception as e:
+            ui.err(SOURCE, f"  ↳ download failed: {e}")
+            report.errors.append(f"download {iid}: {e}")
+
+        await ctx.ingest.post_item({
+            "account_id": ctx.account_id,
+            "display_name": ctx.display_name,
+            "source": SOURCE,
+            "item_id": iid,
+            "folder_id": entry["parent"],
+            "item_type": "file",
+            "subject": entry["name"],
+            "sender_name": None,
+            "sender_address": None,
+            "recipients": [],
+            "received_at": entry.get("modified_at"),
+            "body_text": iid,
+            "raw_meta": {"folder_path": entry["parent"], "web_url": page.url},
+            "attachments": atts_payload,
+        })
+        report.items_new += 1
+        seen.add(iid)
+        if budget is not None:
+            budget -= 1
+
+    await page.close()
+    return report
+
+
+async def _wait_for_list(page, *, timeout_ms: int) -> bool:
+    """Poll until named filename cells render (not just empty virtualized shells).
+
+    ODC's SPA paints the grid chrome within a second but fills rows a beat later,
+    so waiting on a bare role=row returns too early. We wait on the actual
+    filename cell having text, which is the only reliable "data is here" signal.
+    """
+    import time as _t
+    deadline = _t.monotonic() + timeout_ms / 1000
+    last_report = 0.0
+    while _t.monotonic() < deadline:
+        try:
+            cells = page.locator(NAME_TEXT)
+            n = await cells.count()
+            if n > 0:
+                txt = (await cells.first.inner_text(timeout=1000)).strip()
+                if txt:
+                    await page.wait_for_timeout(1200)  # let the rest settle
+                    return True
+        except Exception:
+            pass
+        now = _t.monotonic()
+        if now - last_report > 5:
+            ui.info(SOURCE, f"  · still loading… ({int(deadline - now)}s left)")
+            last_report = now
+        await page.wait_for_timeout(1000)
+    return False
+
+
+def _landed_on_marketing(url: str) -> bool:
+    return "microsoft.com" in url and "live.com" not in url
+
+
+async def _bounce_if_marketing(page) -> None:
+    """If we hit www.microsoft.com (marketing redirect), try the mru view."""
+    if not _landed_on_marketing(page.url):
+        return
+    for retry_url in (
+        "https://onedrive.live.com/?qt=mru",
+        "https://onedrive.live.com/?v=browse",
+        "https://onedrive.live.com/?id=root",
+    ):
+        ui.info(SOURCE, f"bounced to marketing; retrying {retry_url}")
+        try:
+            await page.goto(retry_url, wait_until="domcontentloaded", timeout=30_000)
+            await page.wait_for_timeout(2500)
+        except Exception as e:
+            ui.warn(SOURCE, f"  ↳ retry failed: {e}")
+            continue
+        if not _landed_on_marketing(page.url):
+            return
+
+
+async def _click_my_files(page) -> bool:
+    """Click 'My files' in the left rail if present. Returns True if clicked."""
+    for selector in (
+        "a[aria-label*='My files']",
+        "a:has-text('My files')",
+        "button:has-text('My files')",
+        "div[role='menuitem']:has-text('My files')",
+        "span:has-text('My files')",
+    ):
+        try:
+            loc = page.locator(selector).first
+            if await loc.count() and await loc.is_visible():
+                await loc.click(timeout=2500)
+                ui.info(SOURCE, "clicked 'My files'")
+                await page.wait_for_timeout(1500)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def _reach_file_list(page) -> bool:
+    """Get to the rendered 'My files' grid, however personal OneDrive landed.
+
+    ?v=browse sometimes opens the Home dashboard instead of the file list, so a
+    single 'My files' click is unreliable. We try, in turn: the current page,
+    then the ?id=root and ?v=browse deep links — clicking 'My files' each time —
+    and succeed as soon as real filename cells render.
+    """
+    plans = (
+        None,  # whatever we're already on
+        "https://onedrive.live.com/?id=root",
+        "https://onedrive.live.com/?v=browse",
+        "https://onedrive.live.com/?id=root&qt=allmyfiles",
+    )
+    for i, url in enumerate(plans):
+        if url is not None:
+            ui.info(SOURCE, f"  · file list not up yet; navigating {url}")
+            try:
+                await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
+                await page.wait_for_timeout(2500)
+            except Exception as e:
+                ui.warn(SOURCE, f"  ↳ nav failed: {e}")
+                continue
+        await _click_my_files(page)
+        if await _wait_for_list(page, timeout_ms=18_000):
+            return True
+    return False
+
+
+# A trailing ".<ext>" of 1-5 chars means it's a file. Folders never have one.
+_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,5}$")
+
+
+async def _list_entries(page) -> list[dict]:
+    """Return one entry per real file/folder row.
+
+    A real data row is identified by having a selection-checkbox AND a stable
+    data-automationid="row-<n>"; the column-header row (role=columnheader name
+    cell, no checkbox) is excluded. We capture the data-automationid so each row
+    can be re-located by a stable selector at download time — nth() indices go
+    stale once selection reorders the grid.
+    """
+    best: tuple[int, list[dict], str] = (0, [], "")
+    for sel in ROW_SELECTORS:
+        try:
+            if await page.locator(sel).count() == 0:
+                continue
+            await scroll_until_stable(page, sel, max_loops=25, idle_ms=700)
+            rows = page.locator(sel)
+            n = await rows.count()
+            out: list[dict] = []
+            for i in range(n):
+                row = rows.nth(i)
+                try:
+                    # Real data rows have a rowheader name cell; the column-header
+                    # row has a columnheader instead, so this drops "Name".
+                    if await row.locator(NAME_CELL_DATA).count() == 0:
+                        continue
+                    row_key = await row.get_attribute("data-automationid")
+                    name = await _row_name(row)
+                    if not name or not row_key:
+                        continue
+                    is_folder = await _row_is_folder(row, name)
+                except Exception:
+                    continue
+                out.append({"name": name, "is_folder": is_folder, "row_key": row_key})
+            if len(out) > best[0]:
+                best = (len(out), out, sel)
+        except Exception:
+            continue
+    if best[0]:
+        ui.info(SOURCE, f"matched {best[0]} rows via: {best[2]}")
+    return best[1]
+
+
+async def _row_name(row) -> str:
+    # Preferred: the hero filename span's text or title.
+    for sel in ("span[data-id='heroField']", f"{NAME_CELL} span[title]", f"{NAME_CELL} span"):
+        try:
+            el = row.locator(sel).first
+            if await el.count():
+                t = (await el.get_attribute("title")) or (await el.inner_text(timeout=500))
+                t = (t or "").strip()
+                if t:
+                    return t
+        except Exception:
+            continue
+    # Fallback: the selection checkbox carries the item name as aria-label.
+    try:
+        cb = row.locator(SELECTION_CHECKBOX).first
+        if await cb.count():
+            t = (await cb.get_attribute("aria-label") or "").strip()
+            if t:
+                return t
+    except Exception:
+        pass
+    return ""
+
+
+async def _row_is_folder(row, name: str) -> bool:
+    """Folder detection: icon aria-label first, then absence of a file extension.
+
+    The icon <img> can lag the name text on first paint, so we don't rely on it
+    alone — a name with no trailing .ext is treated as a folder.
+    """
+    try:
+        img = row.locator(ICON_IMG).first
+        if await img.count():
+            label = (await img.get_attribute("aria-label") or "").lower()
+            if any(m in label for m in FOLDER_ICON_MARKERS):
+                return True
+            if label.startswith("."):
+                return False
+    except Exception:
+        pass
+    # Icon unavailable/ambiguous — fall back to the name.
+    return _EXT_RE.search(name) is None
+
+
+async def _walk_entries(page, entries, *, path: str, folder_id: str):
+    """Yield entries at the current level; we don't descend into folders yet.
+
+    Descent-via-dblclick turned out to be unreliable in personal OneDrive (the
+    UI sometimes swallows the second click and shows a side panel instead).
+    For now we flatten only the top level; folders are emitted so they show up
+    in the viewer as navigable rows, but not recursed into.
+    """
+    for e in entries:
+        child_path = _join(path, e["name"])
+        yield {
+            "name": e["name"],
+            "path": child_path if not e["is_folder"] else child_path + "/",
+            "parent": folder_id,
+            "is_folder": e["is_folder"],
+            "row_key": e["row_key"],
+        }
+
+
+async def _download_row(page, row_key: str, account_id: str) -> dict | None:
+    """Download exactly one file: clear selection, select this row, Download.
+
+    Selection must be cleared first — ticking checkboxes accumulates, and a
+    multi-item selection makes OneDrive serve a ZIP of everything selected (which
+    is what caused the near-identical ~1 MB "downloads" earlier). We re-locate the
+    row by its stable data-automationid so a reordered grid can't desync us.
+    """
+    row = page.locator(f"div[role='row'][data-automationid='{row_key}']").first
+    if await row.count() == 0:
+        log.debug("row %s vanished before download", row_key)
+        return None
+
+    # Clear any prior selection so nothing becomes a multi-item zip.
+    try:
+        await page.keyboard.press("Escape")
+        await page.wait_for_timeout(250)
+    except Exception:
+        pass
+
+    dl = None
+
+    # Path 1 (preferred): the per-row "More Actions" (⋯) menu → Download. This is
+    # per-item, so it never zips and doesn't depend on toolbar re-render between
+    # files (which is what made the 2nd/3rd toolbar download fail for PDF/PPTX).
+    try:
+        await row.hover(timeout=3000)
+        await page.wait_for_timeout(300)
+        more = row.locator(MORE_ACTIONS).first
+        if await more.count():
+            await more.click(timeout=3000)
+            await page.wait_for_timeout(500)
+            dl = await _click_download_button(page)
+            if dl is None:
+                await page.keyboard.press("Escape")  # close menu before fallback
+    except Exception as e:
+        log.debug("more-actions download failed: %s", e)
+
+    # Path 2: select via checkbox, use the command-bar Download.
+    if dl is None:
+        try:
+            cb = row.locator(SELECTION_CHECKBOX).first
+            if await cb.count():
+                await cb.click(timeout=3000, force=True)
+            else:
+                await row.click(timeout=3000)
+            await page.wait_for_timeout(700)
+            dl = await _click_download_button(page)
+        except Exception as e:
+            log.debug("toolbar download failed: %s", e)
+
+    # Path 3: right-click context menu.
+    if dl is None:
+        try:
+            await row.click(button="right", timeout=3000)
+            await page.wait_for_timeout(800)
+            dl = await _click_download_button(page)
+        except Exception as e:
+            log.debug("context-menu download failed: %s", e)
+
+    if dl is None:
+        return None
+    suggested = dl.suggested_filename
+    # A .zip we didn't ask for means a multi-select slipped through — reject it so
+    # we never store a mislabeled blob.
+    if suggested.lower().endswith(".zip"):
+        log.debug("got a zip for %s — selection leaked, skipping", row_key)
+        return None
+    target = paths().downloads(account_id) / suggested
+    await dl.save_as(str(target))
+    raw = Path(target).read_bytes()
+    return {
+        "filename": suggested,
+        "byte_size": len(raw),
+        "data_b64": base64.b64encode(raw).decode("ascii"),
+    }
+
+
+async def _click_download_button(page):
+    """Poll for a Download command; click it inside an expect_download. Returns a
+    Playwright Download or None."""
+    import time as _t
+    deadline = _t.monotonic() + 8
+    while _t.monotonic() < deadline:
+        for sel in COMMAND_DOWNLOAD:
+            try:
+                btn = page.locator(sel).first
+                if await btn.count() == 0 or not await btn.is_visible():
+                    continue
+                async with page.expect_download(timeout=45_000) as dl_info:
+                    await btn.click(timeout=3000)
+                return await dl_info.value
+            except Exception as e:
+                log.debug("download via %s failed: %s", sel, e)
+                continue
+        await page.wait_for_timeout(600)
+    return None
+
+
+def _join(a: str, b: str) -> str:
+    if a.endswith("/"):
+        return a + b
+    return a + "/" + b
+
+
+async def _dump_dom(page, account_id: str) -> None:
+    try:
+        html = await page.content()
+    except Exception:
+        return
+    out = paths().logs / f"{account_id}-onedrive-dom.html"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(html, encoding="utf-8", errors="replace")
+    ui.info(SOURCE, f"DOM saved: {out}")

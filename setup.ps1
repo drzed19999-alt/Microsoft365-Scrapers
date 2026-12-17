@@ -1,0 +1,92 @@
+<#
+    M365 Lake - one-shot setup for a fresh Windows machine (e.g. an RDP box).
+
+    Run it from the project root:
+
+        powershell -ExecutionPolicy Bypass -File .\setup.ps1
+
+    It is idempotent - safe to re-run to repair or update the environment.
+    It creates a local .venv, installs the package, and downloads the
+    Chromium browser Playwright needs. It does NOT sign you in: do that
+    interactively afterwards with `m365-lake login` (see the printed steps).
+#>
+[CmdletBinding()]
+param(
+    [switch]$Dev    # also install the dev/test extras (pytest)
+)
+
+$ErrorActionPreference = "Stop"
+Set-Location -Path $PSScriptRoot
+
+function Write-Step($msg) { Write-Host "`n==> $msg" -ForegroundColor Cyan }
+
+# --- 1. locate a Python >= 3.11 -------------------------------------------
+Write-Step "Looking for Python 3.11+"
+$py = $null
+foreach ($cand in @(@("py","-3"), @("python"), @("python3"))) {
+    $exe = $cand[0]
+    if (Get-Command $exe -ErrorAction SilentlyContinue) {
+        $verArgs = @()
+        if ($cand.Count -gt 1) { $verArgs += $cand[1..($cand.Count-1)] }
+        $verArgs += @("-c", "import sys;print('%d.%d'%sys.version_info[:2])")
+        try { $v = & $exe @verArgs } catch { continue }
+        if ($v -match '^\s*(\d+)\.(\d+)') {
+            $maj = [int]$Matches[1]; $min = [int]$Matches[2]
+            if ($maj -eq 3 -and $min -ge 11) {
+                $py = $cand
+                Write-Host "    found Python $v ($exe)" -ForegroundColor Green
+                break
+            }
+        }
+    }
+}
+if (-not $py) {
+    Write-Host "`nNo Python 3.11+ found. Install it, then re-run this script:" -ForegroundColor Yellow
+    Write-Host "    winget install --id Python.Python.3.12 -e --source winget" -ForegroundColor Yellow
+    Write-Host "  (close and reopen PowerShell afterwards so PATH refreshes)" -ForegroundColor Yellow
+    exit 1
+}
+
+# --- 2. create the virtual environment ------------------------------------
+Write-Step "Creating .venv"
+if (-not (Test-Path ".\.venv\Scripts\python.exe")) {
+    & $py[0] @($py[1..($py.Count-1)]) -m venv .venv
+} else {
+    Write-Host "    .venv already exists - reusing" -ForegroundColor Green
+}
+$vpy = ".\.venv\Scripts\python.exe"
+
+# --- 3. install the package + browser -------------------------------------
+Write-Step "Upgrading pip"
+& $vpy -m pip install --upgrade pip --quiet
+
+Write-Step "Installing m365-lake (editable)"
+if ($Dev) { & $vpy -m pip install -e ".[dev]" } else { & $vpy -m pip install -e "." }
+
+Write-Step "Installing the Chromium browser for Playwright"
+& $vpy -m playwright install chromium
+
+# --- 4. done --------------------------------------------------------------
+Write-Host "`n==================================================" -ForegroundColor Green
+Write-Host " Setup complete." -ForegroundColor Green
+Write-Host "==================================================" -ForegroundColor Green
+Write-Host @"
+
+Next steps (run inside this folder):
+
+  1. Activate the environment:
+       .\.venv\Scripts\Activate.ps1
+
+  2. Sign in to your Microsoft account (opens a browser - do it yourself):
+       m365-lake login acme --personal
+
+  3. Pull your data:
+       m365-lake scrape acme --full
+
+  4. Browse it:
+       m365-lake viewer
+
+The data lake is stored in:  $env:USERPROFILE\.m365-lake
+To put it elsewhere, set M365_LAKE_HOME before running any command.
+
+"@ -ForegroundColor Gray
