@@ -39,6 +39,21 @@ function Test-Python311 {
     return $false
 }
 
+function Update-SessionPath {
+    $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' +
+                [Environment]::GetEnvironmentVariable('Path','User')
+    foreach ($dir in @(
+        'C:\Program Files\Python312',
+        'C:\Program Files\Python312\Scripts',
+        (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312'),
+        (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\Scripts')
+    )) {
+        if ((Test-Path $dir) -and ($env:Path -notlike "*$dir*")) {
+            $env:Path = "$dir;$env:Path"
+        }
+    }
+}
+
 function Install-Python {
     Write-Step 'Installing Python 3.12'
     if (Get-Command winget -ErrorAction SilentlyContinue) {
@@ -50,16 +65,21 @@ function Install-Python {
         Write-Host "    winget not found; downloading $url"
         Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $out
         Write-Host '    running silent install (all users, add to PATH)'
-        Start-Process -FilePath $out -Wait -ArgumentList `
+        $proc = Start-Process -FilePath $out -Wait -PassThru -ArgumentList `
             '/quiet','InstallAllUsers=1','PrependPath=1','Include_pip=1','Include_launcher=1'
+        if ($proc.ExitCode -ne 0) {
+            $log = Get-ChildItem -Path $env:TEMP -Filter 'Python*.log' -ErrorAction SilentlyContinue |
+                   Sort-Object LastWriteTime -Descending | Select-Object -First 1
+            $hint = if ($log) { " See log: $($log.FullName)" } else { '' }
+            throw "Python installer failed with exit code $($proc.ExitCode).$hint"
+        }
     }
-    # Refresh PATH for the current session so python resolves immediately.
-    $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' +
-                [Environment]::GetEnvironmentVariable('Path','User')
+    Update-SessionPath
 }
 
 # --- 1. Python ------------------------------------------------------------
 Write-Step 'Checking for Python 3.11+'
+Update-SessionPath
 if (Test-Python311) {
     Write-Host '    Python 3.11+ already present' -ForegroundColor Green
 } else {
