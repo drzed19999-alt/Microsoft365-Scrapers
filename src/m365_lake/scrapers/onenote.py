@@ -28,11 +28,15 @@ log = logging.getLogger("m365_lake.scrapers.onenote")
 
 SOURCE = "onenote"
 
-# App-chrome strings that are never a notebook name.
+# App-chrome strings that are never a notebook name (EN + FR + common locales).
 _CHROME = {
     "onenote", "buy microsoft 365", "onenote notebooks", "recent",
     "your notebooks", "m365 files", "new", "no recent notebooks found.",
     "no recent notebooks found", "sign in", "settings", "help",
+    "acheter microsoft 365", "blocs-notes onenote", "récents", "récent",
+    "vos blocs-notes", "fichiers m365", "nouveau", "aucun bloc-notes récent trouvé.",
+    "aucun bloc-notes récent trouvé", "aucun bloc-notes récent", "se connecter",
+    "paramètres", "aide", "mes blocs-notes",
 }
 
 # Best-effort notebook-entry selectors, tried in order. The account was empty
@@ -129,7 +133,14 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
             body = (await page.inner_text("body", timeout=3000)).lower()
         except Exception:
             body = ""
-        if "no recent notebooks" in body or "notebooks" in body:
+        if any(
+            marker in body
+            for marker in (
+                "no recent notebooks", "notebooks",
+                "aucun bloc-notes", "bloc-notes", "blocs-notes", "carnets",
+                "blocs de notas", "notizbücher",
+            )
+        ):
             ui.ok(SOURCE, "no notebooks in this account")
         else:
             ui.warn(SOURCE, "no notebooks found; DOM selectors may need updating")

@@ -31,19 +31,19 @@ SOURCE = "calendar"
 # empty slot's begins with the time. We split on that to get subject + when.
 _EVENTS_JS = r"""() => {
   const out = [];
-  const timeRe = /(\d{1,2}:\d{2})\s+to\s+(\d{1,2}:\d{2})/;
+  const timeRe = /(?:de\s+)?(\d{1,2}:\d{2})\s+(?:to|à|-|–)\s+(\d{1,2}:\d{2})/i;
   for (const e of document.querySelectorAll("[role='button'][aria-label]")) {
     const id = e.getAttribute('id') || '';
     if (id.startsWith('selectedInterval')) continue;      // empty slot
     const label = (e.getAttribute('aria-label') || '').trim();
     if (!label || label.length < 4) continue;
-    const isAllDay = /all day/i.test(label);
+    const isAllDay = /(?:all day|toute la journée|journée entière)/i.test(label);
     const m = label.match(timeRe);
     let subject = '';
     if (m) {
       subject = label.slice(0, m.index).replace(/[,\s]+$/, '').trim();
     } else if (isAllDay) {
-      subject = label.replace(/,?\s*all day.*$/i, '').trim();
+      subject = label.replace(/,?\s*(?:all day|toute la journée|journée entière).*$/i, '').trim();
     } else {
       continue;                                           // not an event label
     }

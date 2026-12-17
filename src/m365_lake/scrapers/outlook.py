@@ -29,8 +29,13 @@ log = logging.getLogger("m365_lake.scrapers.outlook")
 
 SOURCE = "outlook"
 
-# "Inbox - 1 item (0 unread)" / "Sent Items - 0 items" / "Inbox - 3 unread" → folder name.
-_FOLDER_TITLE_RE = re.compile(r"^(?P<name>.+?)(?:\s+-\s+|\s*,\s*)\d+\s+(?:items?|unread)\b", re.I)
+# "Inbox - 1 item (0 unread)" / "Boîte de réception - 1 élément (0 non lu)" /
+# "Inbox - 3 unread" / "Archive, 25 items" → folder name before the count suffix.
+# In OWA across locales, only real mail folders carry a " - <digits> <unit>" suffix.
+_FOLDER_TITLE_RE = re.compile(
+    r"^(?P<name>.+?)(?:\s+-\s+\d+\s+\S+|\s*,\s*\d+\s+(?:items?|unread|éléments?|non\s+lus?))\b",
+    re.I,
+)
 # A date-ish token inside a row aria-label: "Fri 11/12", "11/12/2025", "3:04 PM".
 _DATE_RE = re.compile(
     r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)?\s*\d{1,2}[/\-]\d{1,2}(?:[/\-]\d{2,4})?"
@@ -142,6 +147,7 @@ async def _list_folders(page) -> list[dict]:
                     continue
                 title = (await n.get_attribute("title") or "").strip()
                 aria = (await n.get_attribute("aria-label") or "").strip()
+                dfn = (await n.get_attribute("data-folder-name") or "").strip()
                 name = _folder_name(title) or _folder_name(aria)
             except Exception:
                 continue
@@ -149,10 +155,17 @@ async def _list_folders(page) -> list[dict]:
                 continue
             if name.lower() in FOLDER_SKIP_NAMES or "@" in name:
                 continue
-            if name in seen_keys:
+            key = name.lower()
+            if key in seen_keys:
                 continue
-            seen_keys.add(name)
-            items.append({"id": name, "name": name, "path": name, "_locator": n})
+            seen_keys.add(key)
+            items.append({
+                "id": name,
+                "name": name,
+                "path": name,
+                "_data_folder_name": dfn,
+                "_title_prefix": f"{name} - ",
+            })
         if items:
             break
 
@@ -173,22 +186,28 @@ async def _list_folders(page) -> list[dict]:
                 try:
                     if not await n.is_visible():
                         continue
-                    raw = (
-                        (await n.get_attribute("data-folder-name") or "").strip()
-                        or ((await n.inner_text(timeout=500)) or "").splitlines()[0].strip()
-                    )
+                    dfn = (await n.get_attribute("data-folder-name") or "").strip()
+                    vis = (((await n.inner_text(timeout=500)) or "").splitlines() or [""])[0].strip()
+                    raw = vis or dfn
                 except Exception:
                     continue
                 # Strip trailing unread count if glued onto the first line.
                 name = re.sub(r"\s+\d+$", "", raw).strip()
                 if not name or name.isdigit():
                     continue
-                if name.lower() in FOLDER_SKIP_NAMES or "@" in name:
+                if name.lower() in FOLDER_SKIP_NAMES or (dfn and dfn.lower() in FOLDER_SKIP_NAMES) or "@" in name:
                     continue
-                if name in seen_keys:
+                key = name.lower()
+                if key in seen_keys:
                     continue
-                seen_keys.add(name)
-                items.append({"id": name, "name": name, "path": name, "_locator": n})
+                seen_keys.add(key)
+                items.append({
+                    "id": name,
+                    "name": name,
+                    "path": name,
+                    "_data_folder_name": dfn,
+                    "_title_prefix": f"{name} - ",
+                })
             if items:
                 break
 
@@ -207,8 +226,31 @@ def _folder_name(raw: str) -> str:
 
 
 async def _open_folder(page, f: dict) -> None:
-    """Click a folder; scroll it into view first, retry once, fail quietly."""
-    loc = f["_locator"]
+    """Re-locate and click a folder dynamically so tree re-renders can't shift nth() handles."""
+    cands: list[str] = []
+    dfn = (f.get("_data_folder_name") or "").replace('"', '\\"')
+    tpref = (f.get("_title_prefix") or "").replace('"', '\\"')
+    fname = (f.get("name") or "").replace('"', '\\"')
+    if dfn:
+        # Prefer the main Folders section over Favorites duplicates when both share data-folder-name.
+        cands.append(f"div[role='treeitem'][data-folder-name=\"{dfn}\"]")
+    if tpref:
+        cands.append(f"div[role='treeitem'][title^=\"{tpref}\"]")
+        cands.append(f"div[role='treeitem'][aria-label^=\"{tpref}\"]")
+    if fname:
+        cands.append(f"div[role='treeitem']:has-text(\"{fname}\")")
+
+    loc = None
+    for sel in cands:
+        m = page.locator(sel)
+        cnt = await m.count()
+        if cnt:
+            # If the folder appears in both Favorites and Folders, .last hits the real Folders tree entry.
+            loc = m.last if cnt > 1 else m.first
+            break
+    if loc is None:
+        raise RuntimeError(f"folder element not found for {f.get('name')!r}")
+
     try:
         await loc.scroll_into_view_if_needed(timeout=2000)
     except Exception:

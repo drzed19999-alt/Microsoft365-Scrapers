@@ -19,11 +19,12 @@ are views over real lists, so they are skipped to avoid duplicates; real lists
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 
 from m365_lake import log_ui as ui
-from m365_lake.browser import CookiesExpired, goto_or_fail
+from m365_lake.browser import BrowserSession, CookiesExpired, goto_or_fail
 from m365_lake.config import LOGIN_REDIRECT_HOSTS, paths, surface_url
 
 from .base import ScrapeContext, ScrapeReport
@@ -32,15 +33,28 @@ log = logging.getLogger("m365_lake.scrapers.todo")
 
 SOURCE = "todo"
 
-# Text that only appears on the signed-out marketing/landing page.
-_MARKETING = ("download to do", "to do gives you focus", "welcome to to do")
+# Text that only appears on the signed-out marketing/landing page (EN + FR).
+_MARKETING = (
+    "download to do", "to do gives you focus", "welcome to to do",
+    "télécharger to do", "bienvenue dans to do",
+)
 
-# Left-rail list items carry "<Name>, <N> tasks[, Selected]".
+# Left-rail list items carry "<Name>, <N> tasks[, Selected]" or localized
+# equivalents like "Tâches, 2 tâches" / "Ma journée, 0 tâche, Sélectionné".
 LIST_ITEM = "li.listItem-container, li.todayToolbar, li[class*='listItem']"
-_LIST_ARIA_RE = re.compile(r"^(?P<name>.+?),\s*(?P<count>\d+)\s*tasks?\b", re.I)
+_LIST_ARIA_RE = re.compile(
+    r"^(?P<name>.+?),\s*(?P<count>\d+)\s*(?:tasks?|tâches?|tareas?|aufgaben?|attività|tarefas?)\b",
+    re.I,
+)
 
-# Smart/virtual lists (views, not containers) — skip to avoid duplicate tasks.
-_SMART_LISTS = {"my day", "important", "planned", "assigned to me", "flagged email"}
+# Smart/virtual lists (views, not containers) — skip to avoid duplicate tasks (EN + FR + ES + DE).
+_SMART_LISTS = {
+    "my day", "important", "planned", "assigned to me", "flagged email",
+    "ma journée", "planifié", "affecté à moi", "attribué à moi",
+    "courrier avec indicateur", "courriers avec indicateur",
+    "mi día", "importante", "planeado", "asignado a mí", "correo marcado",
+    "mein tag", "wichtig", "geplant", "mir zugewiesen", "gekennzeichnete e-mail",
+}
 
 _LISTS_JS = r"""
 () => {
@@ -48,7 +62,7 @@ _LISTS_JS = r"""
   for (const el of document.querySelectorAll(
       "li.listItem-container, li.todayToolbar, li[class*='listItem']")) {
     const al = el.getAttribute('aria-label') || '';
-    if (/,\s*\d+\s*tasks?/i.test(al)) out.push(al);
+    if (/,\s*\d+\s*(?:tasks?|tâches?|tareas?|aufgaben?|attività|tarefas?)\b/i.test(al)) out.push(al);
   }
   return out;
 }
@@ -64,7 +78,7 @@ _TASKS_JS = r"""
     let title = '';
     if (cell) {
       const al = cell.getAttribute('aria-label') || '';
-      title = al.split(/\s*Mark as (?:completed|not completed)/i)[0].trim();
+      title = al.split(/\s*(?:Mark as (?:completed|not completed)|Marquer comme (?:terminée?|non terminée?))/i)[0].trim();
     }
     if (!title) title = (r.innerText || '').split('\n')[0].trim();
     const cb = r.querySelector("[role='checkbox']");
@@ -81,7 +95,7 @@ def _is_signed_out(url: str, title: str, body: str) -> bool:
     u, t, b = (url or "").lower(), (title or "").lower(), (body or "").lower()
     if any(h in u for h in LOGIN_REDIRECT_HOSTS):
         return True
-    if any(s in b for s in _MARKETING) and "my day" not in b:
+    if any(s in b for s in _MARKETING) and "my day" not in b and "ma journée" not in b:
         return True
     return False
 
@@ -152,14 +166,45 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
 
     ui.step(SOURCE, f"navigating to {url}")
     page = await ctx.browser.new_page()
+    h1_session: BrowserSession | None = None
     try:
-        await goto_or_fail(page, url)
-    except CookiesExpired as e:
-        ui.err(SOURCE, "cookies expired — re-run `m365-lake login`")
-        report.errors.append(f"cookies_expired: {e}")
-        await page.close()
-        return report
+        try:
+            await goto_or_fail(page, url)
+        except CookiesExpired as e:
+            ui.err(SOURCE, "cookies expired — re-run `m365-lake login`")
+            report.errors.append(f"cookies_expired: {e}")
+            return report
+        except Exception as e:
+            if "ERR_HTTP2_PROTOCOL_ERROR" not in str(e):
+                raise
+            # Datacenter / RDP IPs sometimes hit Akamai HTTP/2 resets on to-do.live.com;
+            # retry automatically in an HTTP/1.1 browser session.
+            ui.info(SOURCE, "HTTP/2 reset by edge CDN — retrying over HTTP/1.1…")
+            await page.close()
+            h1_session = BrowserSession(
+                ctx.account_id,
+                headless=getattr(ctx.browser, "headless", True),
+                disable_http2=True,
+            )
+            await h1_session.__aenter__()
+            page = await h1_session.new_page()
+            try:
+                await goto_or_fail(page, url)
+            except CookiesExpired as ce:
+                ui.err(SOURCE, "cookies expired — re-run `m365-lake login`")
+                report.errors.append(f"cookies_expired: {ce}")
+                return report
 
+        return await _scrape_loaded_todo(ctx, page, url, report, seen, budget)
+    finally:
+        with contextlib.suppress(Exception):
+            await page.close()
+        if h1_session is not None:
+            with contextlib.suppress(Exception):
+                await h1_session.__aexit__(None, None, None)
+
+
+async def _scrape_loaded_todo(ctx, page, url, report, seen, budget) -> ScrapeReport:
     ui.info(SOURCE, "waiting for To Do to render…")
     try:
         await page.wait_for_selector(LIST_ITEM, timeout=20_000)

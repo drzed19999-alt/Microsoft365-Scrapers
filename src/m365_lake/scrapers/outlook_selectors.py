@@ -13,12 +13,16 @@ FOLDER_NODE = [
     "div[role='treeitem']",
 ]
 
-#Tree nodes that are section headers / accounts / shortcuts, not real folders.
-# Matched case-insensitively against the parsed folder name.
+# Tree nodes that are section headers / accounts / shortcuts, not real folders.
+# Matched case-insensitively against the parsed folder name (EN + FR + common locales).
 FOLDER_SKIP_NAMES = {
-    "favourites", "favorites", "folders", "groups", "go to groups",
-    "more", "pinned", "shortcuts", "add favorite", "add favourite",
-    "create new folder", "new folder", "search folders",
+    "favourites", "favorites", "favoris", "favoritos", "favoriten",
+    "folders", "dossiers", "carpetas", "ordner",
+    "groups", "groupes", "go to groups", "accéder aux groupes",
+    "more", "plus", "pinned", "shortcuts", "add favorite", "add favourite",
+    "ajouter aux favoris", "create new folder", "new folder",
+    "nouveau dossier", "créer un nouveau dossier",
+    "search folders", "dossiers de recherche",
 }
 
 SCROLL_LIST = [

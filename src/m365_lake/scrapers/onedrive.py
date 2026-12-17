@@ -59,19 +59,42 @@ ICON_IMG = "[data-automationid='field-DocIcon'] img"
 SELECTION_CHECKBOX = "input[data-automationid='selection-checkbox']"
 MORE_ACTIONS = "button[data-automationid='moreActionsHeroField']"
 
-# Toolbar Download command (only present once a row is selected).
+# Toolbar / context-menu Download command across locales (EN, FR, ES, DE, IT, PT, NL).
+# ODSP uses data-automationid='downloadCommand' and/or Fluent icon data-icon-name='Download'
+# independent of UI language, plus localized labels in Fluent v9 menus.
 COMMAND_DOWNLOAD = [
+    "button[data-automationid='downloadCommand']",
+    "[role='menuitem'][data-automationid='downloadCommand']",
     "button[data-automationid='download']",
+    "[role='menuitem'][data-automationid='download']",
+    "[data-command-key='download']",
+    "[role='menuitem']:has(i[data-icon-name='Download'])",
+    "button:has(i[data-icon-name='Download'])",
     "button[name='Download']",
+    "button[name='Télécharger']",
     "button[aria-label='Download']",
+    "button[aria-label='Télécharger']",
     "button[aria-label^='Download']",
+    "button[aria-label^='Télécharger']",
+    "[role='menuitem']:has-text('Download')",
+    "[role='menuitem']:has-text('Télécharger')",
+    "[role='menuitem']:has-text('Descargar')",
+    "[role='menuitem']:has-text('Herunterladen')",
+    "[role='menuitem']:has-text('Scarica')",
+    "[role='menuitem']:has-text('Baixar')",
+    "[role='menuitem']:has-text('Downloaden')",
     "button:has-text('Download')",
-    "div[role='menuitem']:has-text('Download')",
-    "button[role='menuitem']:has-text('Download')",
+    "button:has-text('Télécharger')",
 ]
 
 # aria-label substrings on the type icon that mean "folder" (localized variants).
 FOLDER_ICON_MARKERS = ("folder", "dossier", "carpeta", "ordner", "cartella")
+
+# OneDrive's 2FA-locked Personal Vault row cannot be downloaded as a file.
+VAULT_NAMES = {
+    "personal vault", "coffre-fort", "coffre-fort personnel",
+    "almacén personal", "persönlicher tresor", "cassaforte personale",
+}
 
 
 async def scrape(ctx: ScrapeContext) -> ScrapeReport:
@@ -261,12 +284,17 @@ async def _click_my_files(page) -> bool:
     for selector in (
         "a[data-automationid='MyFiles']",
         "button[data-automationid='MyFiles']",
-        "a[aria-label*='My files']",
+        "a[aria-label*='My files' i]",
+        "a[aria-label*='Mes fichiers' i]",
         "a[href*='view=0']",
         "a:has-text('My files')",
+        "a:has-text('Mes fichiers')",
         "button:has-text('My files')",
+        "button:has-text('Mes fichiers')",
         "div[role='menuitem']:has-text('My files')",
+        "div[role='menuitem']:has-text('Mes fichiers')",
         "span:has-text('My files')",
+        "span:has-text('Mes fichiers')",
     ):
         try:
             loc = page.locator(selector).first
@@ -372,6 +400,9 @@ async def _list_entries(page) -> list[dict]:
                     )
                     name = await _row_name(row)
                     if not name or row_key is None:
+                        continue
+                    if name.strip().lower() in VAULT_NAMES:
+                        ui.info(SOURCE, f"  · skipping Personal Vault shortcut: {name}")
                         continue
                     is_folder = await _row_is_folder(row, name)
                 except Exception:

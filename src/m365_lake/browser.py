@@ -45,8 +45,25 @@ def is_login_redirect(url: str) -> bool:
 
 
 async def goto_or_fail(page, url: str, *, timeout: int = 60_000) -> None:
-    """Navigate; complete silent/tile SSO if bounced through login; raise CookiesExpired if stuck on sign-in."""
-    await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+    """Navigate; retry transient HTTP/2 resets; complete silent/tile SSO; raise CookiesExpired if stuck on sign-in."""
+    last_err: Exception | None = None
+    for attempt in range(2):
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+            last_err = None
+            break
+        except Exception as e:
+            last_err = e
+            msg = str(e)
+            if attempt == 0 and any(
+                code in msg for code in ("ERR_HTTP2_PROTOCOL_ERROR", "ERR_CONNECTION_RESET", "ERR_NETWORK_CHANGED")
+            ):
+                await page.wait_for_timeout(1200)
+                continue
+            raise
+    if last_err is not None:
+        raise last_err
+
     await page.wait_for_timeout(1500)
     if is_login_redirect(page.url):
         if not await complete_sso_tile(page):
@@ -62,17 +79,35 @@ async def goto_or_fail(page, url: str, *, timeout: int = 60_000) -> None:
 class BrowserSession:
     """Context manager: Chromium + a context bound to storage_state.json."""
 
-    def __init__(self, account_id: str, *, headless: bool = True) -> None:
+    def __init__(
+        self,
+        account_id: str,
+        *,
+        headless: bool = True,
+        disable_http2: bool = False,
+    ) -> None:
         self.account_id = account_id
         self.account_type = account_type(account_id)
         self.headless = headless
+        self.disable_http2 = disable_http2
         self._pw = None
         self._browser = None
         self._context = None
 
     async def __aenter__(self) -> "BrowserSession":
         self._pw = await _playwright()().start()
-        self._browser = await self._pw.chromium.launch(headless=self.headless)
+        launch_args = ["--disable-blink-features=AutomationControlled"]
+        if self.disable_http2:
+            launch_args.append("--disable-http2")
+        self._browser = await self._pw.chromium.launch(
+            headless=self.headless,
+            args=launch_args,
+        )
+        ver = getattr(self._browser, "version", "") or "131.0.0.0"
+        ua = (
+            f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            f"(KHTML, like Gecko) Chrome/{ver} Safari/537.36"
+        )
         state = paths().storage_state(self.account_id)
         state.parent.mkdir(parents=True, exist_ok=True)
         downloads = paths().downloads(self.account_id)
@@ -80,6 +115,7 @@ class BrowserSession:
         self._context = await self._browser.new_context(
             storage_state=str(state) if state.is_file() else None,
             viewport={"width": 1366, "height": 900},
+            user_agent=ua,
             accept_downloads=True,
         )
         return self
@@ -138,8 +174,8 @@ async def interactive_login(account_id: str) -> None:
                 "  - https://onedrive.live.com/\n"
                 "  - https://lists.live.com/\n"
                 "  - https://teams.live.com/        (Teams for personal)\n"
-                "  - https://to-do.office.com/tasks/  (sign in if prompted)\n"
-                "  - https://copilot.microsoft.com/   (sign in if prompted)\n"
+                "  - https://to-do.live.com/tasks/  (To Do for personal)\n"
+                "  - https://copilot.microsoft.com/ (click Sign in / Se connecter once!)\n"
                 "then close the window. To Do and Copilot need their own sign-in,\n"
                 "so don't skip them if you want those scraped.\n"
             )

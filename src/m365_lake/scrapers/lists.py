@@ -33,7 +33,7 @@ ROW = "div[role='row'][data-automationid^='row-']"
 ROW_HEADER = "[role='rowheader']"
 GRIDCELL = "[role='gridcell']"
 
-_GETSTARTED_RE = re.compile(r"get started in\s+(.+)$", re.I)
+_GETSTARTED_RE = re.compile(r"(?:get started in|commencer dans|prise en main de)\s+(.+)$", re.I)
 
 # The Lists home opens an onboarding/"Take tour" dialog whose backdrop
 # (fui-DialogSurface__backdrop) intercepts clicks on the list tiles; dismiss it.
@@ -41,8 +41,11 @@ _DISMISS = [
     "button[aria-label='Close dialog']",
     "button[aria-label='Close banner']",
     "button[aria-label='Close']",
-    "div[role='dialog'] button[aria-label*='Close']",
-    "div[role='alertdialog'] button[aria-label*='Close']",
+    "button[aria-label*='Close' i]",
+    "button[aria-label*='Fermer' i]",
+    "div[role='dialog'] button[aria-label*='Close' i]",
+    "div[role='dialog'] button[aria-label*='Fermer' i]",
+    "div[role='alertdialog'] button[aria-label*='Close' i]",
 ]
 
 

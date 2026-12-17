@@ -17,7 +17,7 @@ import logging
 import re
 
 from m365_lake import log_ui as ui
-from m365_lake.browser import CookiesExpired, goto_or_fail
+from m365_lake.browser import CookiesExpired, complete_sso_tile, goto_or_fail
 from m365_lake.config import paths, surface_url
 
 from .base import ScrapeContext, ScrapeReport
@@ -118,10 +118,35 @@ def _is_signed_out(url: str, title: str, body: str) -> bool:
     b = (body or "").lower()
     if "login.live.com" in u or "login.microsoftonline.com" in u:
         return True
-    if "sign in" in t and "copilot" in t:
+    if ("sign in" in t or "se connecter" in t) and "copilot" in t:
         return True
-    if "sign in" in b and "chat" not in b and "ask me anything" not in b:
+    if ("sign in" in b or "se connecter" in b) and not any(
+        k in b for k in ("chat", "ask me anything", "posez-moi", "message copilot", "demander à copilot")
+    ):
         return True
+    return False
+
+
+async def _try_auto_signin(page) -> bool:
+    """Click Copilot's Sign in / Se connecter button once to reuse existing MSA/Entra SSO cookies."""
+    for sel in (
+        "button[data-testid*='sign-in' i]",
+        "button:has-text('Sign in')",
+        "button:has-text('Se connecter')",
+        "a:has-text('Sign in')",
+        "a:has-text('Se connecter')",
+    ):
+        try:
+            btn = page.locator(sel).first
+            if await btn.count() and await btn.is_visible():
+                ui.info(SOURCE, "attempting automatic SSO sign-in on Copilot…")
+                await btn.click(timeout=3000)
+                await page.wait_for_timeout(3000)
+                await complete_sso_tile(page, timeout_ms=12_000)
+                await page.wait_for_timeout(4000)
+                return True
+        except Exception:
+            continue
     return False
 
 
@@ -154,6 +179,14 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
         body = (await page.inner_text("body", timeout=4000))
     except Exception:
         body = ""
+
+    if _is_signed_out(page.url, title, body):
+        if await _try_auto_signin(page):
+            title = await page.title()
+            try:
+                body = await page.inner_text("body", timeout=4000)
+            except Exception:
+                body = ""
 
     if _is_signed_out(page.url, title, body):
         dump = paths().logs / f"{ctx.account_id}-copilot-debug.html"

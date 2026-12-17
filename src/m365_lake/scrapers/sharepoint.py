@@ -34,13 +34,23 @@ ICON_IMG = "[data-automationid='field-DocIcon'] img"
 MORE_ACTIONS = "button[data-automationid='moreActionsHeroField']"
 SELECTION_CHECKBOX = "input[data-automationid='selection-checkbox']"
 COMMAND_DOWNLOAD = [
-    "button[data-automationid='download']",
     "button[data-automationid='downloadCommand']",
+    "[role='menuitem'][data-automationid='downloadCommand']",
+    "button[data-automationid='download']",
+    "[role='menuitem'][data-automationid='download']",
+    "[data-command-key='download']",
+    "[role='menuitem']:has(i[data-icon-name='Download'])",
+    "button:has(i[data-icon-name='Download'])",
     "button[name='Download']",
+    "button[name='Télécharger']",
     "button[aria-label='Download']",
+    "button[aria-label='Télécharger']",
     "button[aria-label^='Download']",
-    "div[role='menuitem']:has-text('Download')",
-    "button[role='menuitem']:has-text('Download')",
+    "button[aria-label^='Télécharger']",
+    "[role='menuitem']:has-text('Download')",
+    "[role='menuitem']:has-text('Télécharger')",
+    "[role='menuitem']:has-text('Descargar')",
+    "[role='menuitem']:has-text('Herunterladen')",
 ]
 FOLDER_ICON_MARKERS = ("folder", "dossier", "carpeta", "ordner", "cartella")
 _EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,5}$")

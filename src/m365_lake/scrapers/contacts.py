@@ -124,7 +124,10 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
             body = (await page.inner_text("body", timeout=3000)).lower()
         except Exception:
             body = ""
-        if "your contacts" in body or "new contact" in body:
+        if any(
+            k in body
+            for k in ("your contacts", "new contact", "vos contacts", "nouveau contact", "aucun contact")
+        ):
             ui.ok(SOURCE, "no contacts in this account")
         else:
             ui.warn(SOURCE, "no contact rows found; DOM selectors may need updating")

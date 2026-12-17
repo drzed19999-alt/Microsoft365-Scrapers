@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, patch
 from m365_lake import browser as b_mod
 from m365_lake import cli
 from m365_lake.config import UNPINNED_WORK_SOURCES, save_profile, surface_url
-from m365_lake.scrapers import copilot, onedrive, outlook, sharepoint
+from m365_lake.scrapers import copilot, onedrive, outlook, outlook_selectors, sharepoint, todo
 
 
 class BusinessAccountTests(unittest.TestCase):
@@ -127,7 +127,44 @@ class BusinessAccountTests(unittest.TestCase):
         self.assertEqual(outlook._folder_name("Sent Items - 0 items"), "Sent Items")
         self.assertEqual(outlook._folder_name("Inbox - 4 unread"), "Inbox")
         self.assertEqual(outlook._folder_name("Archive, 25 items"), "Archive")
+        self.assertEqual(outlook._folder_name("Boîte de réception - 1 élément (0 non lu)"), "Boîte de réception")
+        self.assertEqual(outlook._folder_name("Éléments envoyés - 0 élément"), "Éléments envoyés")
         self.assertEqual(outlook._folder_name("Favorites"), "")
+        self.assertEqual(outlook._folder_name("Favoris"), "")
+        self.assertIn("favoris", outlook_selectors.FOLDER_SKIP_NAMES)
+        self.assertIn("accéder aux groupes", outlook_selectors.FOLDER_SKIP_NAMES)
+
+    def test_french_onedrive_and_todo_localization(self) -> None:
+        self.assertIn("personal vault", onedrive.VAULT_NAMES)
+        self.assertIn("coffre-fort", onedrive.VAULT_NAMES)
+        self.assertTrue(any("Télécharger" in s for s in onedrive.COMMAND_DOWNLOAD))
+        self.assertTrue(any("downloadCommand" in s for s in onedrive.COMMAND_DOWNLOAD))
+
+        m = todo._LIST_ARIA_RE.match("Tâches, 3 tâches")
+        self.assertIsNotNone(m)
+        assert m is not None
+        self.assertEqual(m.group("name"), "Tâches")
+        self.assertEqual(m.group("count"), "3")
+        self.assertIn("ma journée", todo._SMART_LISTS)
+
+    def test_goto_or_fail_retries_http2_protocol_error(self) -> None:
+        calls = 0
+
+        async def flaky_goto(url, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("Page.goto: net::ERR_HTTP2_PROTOCOL_ERROR at https://to-do.live.com/tasks/")
+            page.url = url
+
+        page = SimpleNamespace(
+            url="about:blank",
+            goto=flaky_goto,
+            wait_for_timeout=AsyncMock(),
+        )
+        asyncio.run(b_mod.goto_or_fail(page, "https://to-do.live.com/tasks/"))
+        self.assertEqual(calls, 2)
+        self.assertEqual(page.url, "https://to-do.live.com/tasks/")
 
     def test_sharepoint_discover_sites_filters_personal_onedrive(self) -> None:
         class FakePage:
