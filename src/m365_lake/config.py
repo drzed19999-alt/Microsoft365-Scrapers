@@ -42,11 +42,12 @@ URLS = {
         "planner":    "https://planner.cloud.microsoft/ui/web",
     },
     "personal": {
-        # account.microsoft.com reliably fails under automated Chromium
-        # (net::ERR_HTTP2_PROTOCOL_ERROR / ERR_CONNECTION_RESET), which used to
-        # make the login window flash open and vanish. outlook.live.com/mail
-        # triggers the MSA sign-in and lands on a working surface afterwards.
-        "login":      "https://outlook.live.com/mail/",
+        # login.live.com lands directly on the Microsoft account sign-in form.
+        # (account.microsoft.com throws HTTP2/connection-reset under automated
+        # Chromium; outlook.live.com/mail bounces a signed-OUT session to the
+        # Outlook marketing page instead of a sign-in form.) After signing in
+        # here, the tour's outlook.live.com surfaces load the real mailbox.
+        "login":      "https://login.live.com/",
         "outlook":    "https://outlook.live.com/mail/",
         "people":     "https://outlook.live.com/people/",
         # ?v=browse forces the file-browser app; without it, onedrive.live.com's
