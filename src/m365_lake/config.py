@@ -16,6 +16,12 @@ INGEST_HOST = "127.0.0.1"
 INGEST_PORT = 8765
 INGEST_URL = f"http://{INGEST_HOST}:{INGEST_PORT}"
 
+# Force every Playwright browser context to this locale so Microsoft serves its
+# UI in English regardless of the machine's system language (e.g. a French RDP).
+# This keeps menus/buttons in English, which also keeps the scrapers' selectors
+# predictable. Sets navigator.language + the Accept-Language header.
+BROWSER_LOCALE = "en-US"
+
 # Account types: "work" = Entra ID (M365 Business/Enterprise, @company.com),
 # "personal" = consumer Microsoft Account (@outlook.com, @hotmail.com, @live.com).
 # Personal accounts have no SharePoint and no Teams channels; those scrapers

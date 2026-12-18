@@ -18,6 +18,7 @@ from types import TracebackType
 from typing import Any
 
 from m365_lake.config import (
+    BROWSER_LOCALE,
     LOGIN_REDIRECT_HOSTS,
     URLS,
     account_type,
@@ -134,6 +135,7 @@ class BrowserSession:
             storage_state=str(state) if state.is_file() else None,
             viewport={"width": 1366, "height": 900},
             user_agent=ua,
+            locale=BROWSER_LOCALE,
             accept_downloads=True,
         )
         return self
@@ -187,6 +189,7 @@ async def interactive_login(account_id: str, *, proxy_override: str | None = Non
         ctx = await browser.new_context(
             storage_state=str(state_path) if state_path.is_file() else None,
             viewport={"width": 1280, "height": 900},
+            locale=BROWSER_LOCALE,
             accept_downloads=True,
         )
         if proxy:
