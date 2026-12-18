@@ -28,6 +28,9 @@ RESET  = "\x1b[0m"
 BOLD   = "\x1b[1m"
 DIM    = "\x1b[2m"
 
+# OUTLAWS brand gold (#f2b705), as a truecolor foreground escape.
+GOLD = "\x1b[38;2;242;183;5m"
+
 FG = {
     "gray":    "\x1b[90m",
     "red":     "\x1b[91m",
@@ -63,6 +66,38 @@ def _enabled() -> bool:
     return sys.stdout.isatty() or bool(os.environ.get("WT_SESSION") or os.environ.get("TERM_PROGRAM"))
 
 
+def _enable_windows_vt() -> None:
+    """Turn on ANSI escape handling in a legacy Windows console (conhost).
+
+    Double-clicking run.bat lands in conhost, where virtual-terminal processing
+    is off by default — our color codes would print as literal gibberish and
+    screen-clearing would not work. Flip it on for stdout/stderr. No-op on
+    non-Windows, or if the call fails (then we simply fall back to plain text).
+    """
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.windll.kernel32
+        k32.GetStdHandle.restype = wintypes.HANDLE
+        k32.GetStdHandle.argtypes = [wintypes.DWORD]
+        k32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+        for std in (-11, -12):  # STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+            h = k32.GetStdHandle(wintypes.DWORD(std & 0xFFFFFFFF))
+            if not h:
+                continue
+            mode = wintypes.DWORD()
+            if k32.GetConsoleMode(h, ctypes.byref(mode)):
+                k32.SetConsoleMode(h, mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+    except Exception:
+        pass
+
+
+_enable_windows_vt()
 _COLOR = _enabled()
 
 
@@ -70,6 +105,24 @@ def _wrap(s: str, *codes: str) -> str:
     if not _COLOR or not codes:
         return s
     return "".join(codes) + s + RESET
+
+
+def paint(s: str, *codes: str) -> str:
+    """Public: wrap text in ANSI codes (no-op when color is disabled)."""
+    return _wrap(s, *codes)
+
+
+def color_enabled() -> bool:
+    return _COLOR
+
+
+def clear() -> None:
+    """Clear the screen — ANSI when available, else the OS clear command."""
+    if _COLOR:
+        sys.stdout.write("\x1b[2J\x1b[3J\x1b[H")
+        sys.stdout.flush()
+    elif sys.stdout.isatty():
+        os.system("cls" if os.name == "nt" else "clear")
 
 
 def _tag(source: str) -> str:

@@ -461,10 +461,12 @@ def _ask_company(profiles: list[tuple[str, str, bool]], *, allow_new: bool) -> s
         return _slug(raw) if raw else aid
 
     if profiles:
-        print("  Configured accounts:")
+        print("  " + ui.paint("Configured accounts:", ui.DIM))
         for idx, (aid, atype, has_state) in enumerate(profiles, 1):
-            status = "logged in" if has_state else "no login yet"
-            print(f"    {idx}) {aid} [{atype}, {status}]")
+            status = (ui.paint("logged in", ui.FG["green"]) if has_state
+                      else ui.paint("no login yet", ui.FG["red"]))
+            num = ui.paint(str(idx), ui.GOLD, ui.BOLD)
+            print(f"    {num}) {ui.paint(aid, ui.BOLD)} {ui.paint(atype, ui.FG['yellow'])} · {status}")
 
     default_name = profiles[0][0] if profiles else "company"
     prompt = f"  Company label (or number) [{default_name}]: "
@@ -476,125 +478,202 @@ def _ask_company(profiles: list[tuple[str, str, bool]], *, allow_new: bool) -> s
     return _slug(raw)
 
 
+def _ago(iso: str | None) -> str:
+    """Human 'time since' for a stored ISO timestamp."""
+    if not iso:
+        return "never scraped"
+    try:
+        from datetime import datetime, timezone
+        dt = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        secs = max(0, int((datetime.now(timezone.utc) - dt).total_seconds()))
+        if secs < 60:
+            return "just now"
+        if secs < 3600:
+            return f"{secs // 60}m ago"
+        if secs < 86400:
+            return f"{secs // 3600}h ago"
+        return f"{secs // 86400}d ago"
+    except Exception:
+        return str(iso)[:10]
+
+
+def _account_stats() -> dict[str, tuple[int, str | None]]:
+    """Best-effort {account_id: (item_count, last_scraped_at)} from the local DB."""
+    stats: dict[str, tuple[int, str | None]] = {}
+    try:
+        dbp = paths().db
+        if not dbp.is_file():
+            return stats
+        from m365_lake.storage import db as _db
+        conn = _db.connect(dbp)
+        try:
+            for a in _db.list_accounts(conn):
+                stats[a["account_id"]] = (a.get("item_count", 0), a.get("last_scraped_at"))
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    return stats
+
+
+def _render_menu(profiles: list[tuple[str, str, bool]], stats: dict) -> None:
+    """Draw the branded OUTLAWS launcher screen."""
+    G, B, D = ui.GOLD, ui.BOLD, ui.DIM
+    FG = ui.FG
+    P = ui.paint
+    rule = P("─" * 60, G)
+
+    try:
+        px = mask_proxy(resolve_proxy())
+    except Exception as e:
+        px = f"invalid ({e})"
+    px_col = P(px, FG["gray"]) if px.startswith("none") else P(px, FG["cyan"])
+
+    print(rule)
+    print(f"  {P('$', G, B)}  {P('OUTLAWS', FG['white'], B)}   {P('· M365 Lake', D)}")
+    print(f"  {P('local-first Microsoft 365 warehouse', D)}")
+    print(rule)
+    print(f"  {P('Proxy', D)}     {px_col}")
+    if profiles:
+        print(f"  {P('Accounts', D)}")
+        for aid, atype, logged in profiles:
+            count, last = stats.get(aid, (0, None))
+            state = P("● logged in", FG["green"]) if logged else P("○ not logged in", FG["red"])
+            meta = P(f"{count} items · {_ago(last)}", D)
+            print(f"    {P(aid, FG['white'], B)}  {P(atype, FG['yellow'])}  {state}  {meta}")
+    else:
+        print(f"  {P('Accounts', D)}  {P('(none yet — pick 1 or 2 to sign in)', D)}")
+    print(rule)
+
+    def grp(title: str) -> None:
+        print(f"\n  {P(title, D, B)}")
+
+    def opt(n: str, label: str, hint: str = "") -> None:
+        tail = f"  {P('— ' + hint, D)}" if hint else ""
+        print(f"   {P(n, G, B)}  {label}{tail}")
+
+    grp("SIGN IN")
+    opt("1", "Business / Work account")
+    opt("2", "Personal account", "@outlook / @hotmail / @live")
+    grp("SCRAPE")
+    opt("3", "Full pull", "all sources")
+    opt("4", "Quick update", "new items only")
+    opt("5", "Single source…")
+    grp("DATA & SETTINGS")
+    opt("6", "Open viewer in browser")
+    opt("7", "Proxy", "set / check exit IP / clear")
+    opt("8", "Logout / wipe")
+    print()
+    opt("0", "Exit")
+
+
+def _menu_action(choice: str, profiles: list[tuple[str, str, bool]]) -> None:
+    """Dispatch one launcher choice. Returns to let the caller pause + redraw."""
+    if choice in ("1", "2"):
+        company = _ask_company(profiles, allow_new=True)
+        if not company:
+            return
+        main(["login", company] + (["--personal"] if choice == "2" else ["--work"]))
+
+    elif choice in ("3", "4"):
+        if not profiles:
+            ui.warn("menu", "no account yet — use option 1 or 2 to sign in first")
+            return
+        company = _ask_company(profiles, allow_new=False)
+        if not company:
+            return
+        main(["scrape", company] + (["--full"] if choice == "3" else []))
+
+    elif choice == "5":
+        if not profiles:
+            ui.warn("menu", "no account yet — use option 1 or 2 to sign in first")
+            return
+        company = _ask_company(profiles, allow_new=False)
+        if not company:
+            return
+        print("  " + ui.paint("sources: ", ui.DIM) + ", ".join(ALL_SOURCES))
+        src = input("  Source [outlook]: ").strip().lower() or "outlook"
+        if src not in ALL_SOURCES:
+            ui.err("menu", f"unknown source: {src}")
+            return
+        full_ans = input("  Full re-pull? [y/N]: ").strip().lower()
+        argv = ["scrape", company, "--source", src]
+        if full_ans in ("y", "yes"):
+            argv.append("--full")
+        main(argv)
+
+    elif choice == "6":
+        main(["viewer"])
+
+    elif choice == "7":
+        print("   " + ui.paint("a", ui.GOLD, ui.BOLD) + "  Set / replace proxy (and test exit IP)")
+        print("   " + ui.paint("b", ui.GOLD, ui.BOLD) + "  Test current exit IP")
+        print("   " + ui.paint("c", ui.GOLD, ui.BOLD) + "  Clear proxy (use direct connection)")
+        sub = input("  Choose [a/b/c]: ").strip().lower()
+        if sub == "a":
+            val = input(
+                "  Paste proxy (user:pass:host:port, host:port:user:pass, or http://...): "
+            ).strip()
+            if val:
+                main(["proxy", val, "--check"])
+        elif sub == "b":
+            main(["proxy", "--check"])
+        elif sub == "c":
+            main(["proxy", "--clear"])
+
+    elif choice == "8":
+        print("   " + ui.paint("a", ui.GOLD, ui.BOLD) + "  Logout one account (keep scraped data)")
+        print("   " + ui.paint("b", ui.GOLD, ui.BOLD) + "  Logout + wipe one account's scraped data")
+        print("   " + ui.paint("c", ui.GOLD, ui.BOLD) + "  Wipe EVERYTHING (all logins + all data)")
+        sub = input("  Choose [a/b/c]: ").strip().lower()
+        if sub in ("a", "b"):
+            company = _ask_company(profiles, allow_new=False)
+            if company:
+                main(["logout", company] + (["--wipe"] if sub == "b" else []))
+        elif sub == "c":
+            confirm = input("  Type " + ui.paint("YES", ui.FG["red"], ui.BOLD)
+                            + " to wipe all logins and scraped data: ").strip()
+            if confirm == "YES":
+                main(["logout", "--all", "--wipe"])
+
+    else:
+        ui.warn("menu", "pick a number from 0 to 8")
+
+
 def cmd_menu(args: argparse.Namespace) -> int:
-    """Interactive console menu for double-click RDP operation."""
+    """Interactive, branded console launcher for double-click RDP operation."""
     while True:
-        try:
-            px_str = mask_proxy(resolve_proxy())
-        except Exception as e:
-            px_str = f"invalid ({e})"
+        ui.clear()
         profiles = _local_profiles()
-        if profiles:
-            acct_str = ", ".join(
-                f"{aid} [{atype}, {'logged in' if ok else 'not logged in'}]"
-                for aid, atype, ok in profiles
-            )
-        else:
-            acct_str = "(none yet — choose 1 or 2 to sign in)"
-
-        print("\n============================================================")
-        print("  M365 Lake — RDP Launcher")
-        print("============================================================")
-        print(f"  Proxy    : {px_str}")
-        print(f"  Accounts : {acct_str}")
-        print("------------------------------------------------------------")
-        print("  1) Login  — Business / Work account")
-        print("  2) Login  — Personal account (@outlook / @hotmail / @live)")
-        print("  3) Scrape — Full pull (all sources)")
-        print("  4) Scrape — Quick update (new items only)")
-        print("  5) Scrape — Single source (outlook, onedrive, teams-chat…)")
-        print("  6) Viewer — Open local data viewer in browser")
-        print("  7) Proxy  — Set / Check exit IP / Clear")
-        print("  8) Logout — Clear saved Microsoft login / Wipe data")
-        print("  0) Exit")
-        print("------------------------------------------------------------")
+        stats = _account_stats()
+        _render_menu(profiles, stats)
 
         try:
-            choice = input("Select an option [0-8]: ").strip()
+            choice = input("\n  " + ui.paint("❯", ui.GOLD, ui.BOLD) + " Select [0-8]: ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             print()
             return 0
 
         if choice in ("0", "q", "quit", "exit"):
+            ui.clear()
             return 0
 
+        print()
         try:
-            if choice in ("1", "2"):
-                personal = choice == "2"
-                company = _ask_company(profiles, allow_new=True)
-                if not company:
-                    continue
-                main(["login", company] + (["--personal"] if personal else ["--work"]))
-
-            elif choice in ("3", "4"):
-                if not profiles:
-                    print("  [!] No account logged in yet — run option 1 or 2 first.")
-                    continue
-                company = _ask_company(profiles, allow_new=False)
-                if not company:
-                    continue
-                argv = ["scrape", company] + (["--full"] if choice == "3" else [])
-                main(argv)
-
-            elif choice == "5":
-                if not profiles:
-                    print("  [!] No account logged in yet — run option 1 or 2 first.")
-                    continue
-                company = _ask_company(profiles, allow_new=False)
-                if not company:
-                    continue
-                print(f"  Available sources: {', '.join(ALL_SOURCES)}")
-                src = input("  Source name [outlook]: ").strip().lower() or "outlook"
-                if src not in ALL_SOURCES:
-                    print(f"  [!] Unknown source: {src}")
-                    continue
-                full_ans = input("  Full re-pull? [y/N]: ").strip().lower()
-                argv = ["scrape", company, "--source", src]
-                if full_ans in ("y", "yes"):
-                    argv.append("--full")
-                main(argv)
-
-            elif choice == "6":
-                main(["viewer"])
-
-            elif choice == "7":
-                print("  a) Set / replace proxy (and test exit IP)")
-                print("  b) Test current exit IP")
-                print("  c) Clear proxy (use direct connection)")
-                sub = input("  Choose [a/b/c]: ").strip().lower()
-                if sub == "a":
-                    val = input(
-                        "  Paste proxy (user:pass:host:port, host:port:user:pass, or http://...): "
-                    ).strip()
-                    if val:
-                        main(["proxy", val, "--check"])
-                elif sub == "b":
-                    main(["proxy", "--check"])
-                elif sub == "c":
-                    main(["proxy", "--clear"])
-
-            elif choice == "8":
-                print("  a) Logout one account (keep scraped data)")
-                print("  b) Logout + wipe one account's scraped data")
-                print("  c) Wipe EVERYTHING on this machine (all logins + all data)")
-                sub = input("  Choose [a/b/c]: ").strip().lower()
-                if sub in ("a", "b"):
-                    company = _ask_company(profiles, allow_new=False)
-                    if company:
-                        argv = ["logout", company] + (["--wipe"] if sub == "b" else [])
-                        main(argv)
-                elif sub == "c":
-                    confirm = input("  Type YES to wipe all logins and scraped data: ").strip()
-                    if confirm == "YES":
-                        main(["logout", "--all", "--wipe"])
-            else:
-                print("  [!] Pick a number from 0 to 8.")
+            _menu_action(choice, profiles)
         except SystemExit:
             pass
         except KeyboardInterrupt:
             print("\n  (interrupted — returning to menu)")
         except Exception as e:
-            print(f"  [error] {e}", file=sys.stderr)
+            ui.err("menu", str(e))
+
+        try:
+            input(ui.paint("\n  press Enter to return to the menu… ", ui.DIM))
+        except (EOFError, KeyboardInterrupt):
+            return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
