@@ -1,4 +1,4 @@
-<#
+﻿<#
     M365 Lake - one-shot setup for a fresh Windows machine (e.g. an RDP box).
 
     Run it from the project root:
@@ -100,13 +100,32 @@ if ($Proxy) {
     }
 }
 
-# --- 5. done --------------------------------------------------------------
+# --- 5. create Desktop launcher -------------------------------------------
+try {
+    $desktopDir = [Environment]::GetFolderPath("Desktop")
+    if ($desktopDir -and (Test-Path $desktopDir)) {
+        $launcherPath = Join-Path $desktopDir "M365-Scraper.bat"
+        $runBatPath   = Join-Path $PSScriptRoot "run.bat"
+        $launcherBody = "@echo off`r`ncd /d `"$PSScriptRoot`"`r`ncall `"$runBatPath`"`r`n"
+        Set-Content -Path $launcherPath -Value $launcherBody -Encoding ASCII
+        Write-Host "`n    Desktop launcher created: $launcherPath" -ForegroundColor Green
+    }
+} catch {
+    Write-Host "    (could not create Desktop launcher: $_)" -ForegroundColor Yellow
+}
+
+# --- 6. done --------------------------------------------------------------
 Write-Host "`n==================================================" -ForegroundColor Green
 Write-Host " Setup complete." -ForegroundColor Green
 Write-Host "==================================================" -ForegroundColor Green
 Write-Host @"
 
-Next steps (run inside this folder):
+Next steps:
+
+  Easiest — just double-click  M365-Scraper.bat  on your Desktop!
+  (Or double-click  run.bat  inside this folder.)
+
+  Or via CLI inside this folder:
 
   1. Activate the environment:
        .\.venv\Scripts\Activate.ps1

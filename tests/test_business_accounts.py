@@ -261,6 +261,25 @@ class BusinessAccountTests(unittest.TestCase):
         self.assertEqual(rc2, 0)
         self.assertFalse(Path(self._tmp.name).exists())
 
+    def test_interactive_menu_scrape_and_exit(self) -> None:
+        save_profile("acme", account_type="work")
+        st = Path(self._tmp.name) / "profiles" / "acme" / "storage_state.json"
+        st.write_text("{}")
+
+        ran: list[tuple[str, bool]] = []
+
+        async def fake_run(account_id, display, sources, max_items, full, headless, **kwargs):
+            ran.append((account_id, full))
+            return []
+
+        inputs = iter(["3", "", "0"])  # option 3 (full scrape) -> default [acme] -> 0 (exit)
+        with patch("builtins.input", side_effect=lambda _p="": next(inputs)), patch.object(
+            cli, "_ensure_server_running", lambda: None
+        ), patch.object(cli, "_run_sources", fake_run):
+            rc = cli.main([])  # no subcommand -> defaults to menu
+        self.assertEqual(rc, 0)
+        self.assertEqual(ran, [("acme", True)])
+
 
 if __name__ == "__main__":
     unittest.main()
