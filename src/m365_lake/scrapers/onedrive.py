@@ -199,15 +199,16 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
                 ui.ok(SOURCE, f"  ↳ {payload['byte_size']} bytes → blob")
             else:
                 ui.warn(SOURCE, f"  ↳ no download produced for {entry['name']}")
-                # First failure: save the page DOM so the Download control for
-                # this OneDrive UI/locale can be pinned from real markup instead
-                # of guessed. (Downloads work on the EN UI; some FR/newer builds
-                # expose the per-row menu differently.)
+                # First failure: capture the file row AND its opened ⋯ menu so
+                # the Download control for this OneDrive UI/locale can be pinned
+                # from real markup instead of guessed. (Downloads work on the EN
+                # UI; some FR/newer builds expose the per-row menu differently.)
                 if not dumped_on_fail:
                     dumped_on_fail = True
                     with contextlib.suppress(Exception):
+                        await _dump_download_probe(page, entry["row_key"], ctx.account_id)
+                    with contextlib.suppress(Exception):
                         await _dump_dom(page, ctx.account_id)
-                    ui.info(SOURCE, "saved a DOM dump to pin the download control for this UI")
         except Exception as e:
             ui.err(SOURCE, f"  ↳ download failed: {e}")
             report.errors.append(f"download {iid}: {e}")
@@ -614,3 +615,64 @@ async def _dump_dom(page, account_id: str) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(html, encoding="utf-8", errors="replace")
     ui.info(SOURCE, f"DOM saved: {out}")
+
+
+async def _dump_download_probe(page, row_key: str, account_id: str) -> None:
+    """Capture a single file row AND its opened ⋯ menu, so the download control
+    for this OneDrive UI/locale can be pinned from real markup. Small + focused
+    (unlike the whole-page _dump_dom), so it is easy to share."""
+    parts: list[str] = []
+    row = page.locator(
+        f"div[role='row'][data-automationid='{row_key}'], "
+        f"div[role='row'][data-selection-index='{row_key}']"
+    ).first
+    try:
+        parts.append("<!-- ===== FILE ROW ===== -->\n" + await row.evaluate("e => e.outerHTML"))
+    except Exception as e:
+        parts.append(f"<!-- row capture failed: {e} -->")
+
+    # Try to open the per-row "more actions" menu with several candidate selectors
+    # and record which one actually opened something.
+    opened_with = None
+    try:
+        await row.hover(timeout=2500)
+        await page.wait_for_timeout(300)
+        for sel in (
+            "button[data-automationid='moreActionsHeroField']",
+            "button[data-automationid='moreCommandsButton']",
+            "button[aria-label*='More' i]",
+            "button[aria-label*='actions' i]",
+            "button[aria-label*='Plus' i]",
+            "button:has(i[data-icon-name='More'])",
+            "button:has(i[data-icon-name='MoreVertical'])",
+        ):
+            b = row.locator(sel).first
+            if await b.count():
+                try:
+                    await b.click(timeout=2000)
+                    await page.wait_for_timeout(700)
+                    if await page.locator("[role='menu'], .ms-ContextualMenu-list").count():
+                        opened_with = sel
+                        break
+                except Exception:
+                    continue
+    except Exception as e:
+        parts.append(f"<!-- menu open failed: {e} -->")
+    parts.append(f"<!-- more-actions selector that opened a menu: {opened_with!r} -->")
+
+    try:
+        callouts = await page.locator(
+            "[role='menu'], .ms-ContextualMenu, [class*='Callout'], [class*=' contextualMenu']"
+        ).all()
+        for i, c in enumerate(callouts[:3]):
+            parts.append(f"<!-- ===== MENU/CALLOUT {i} ===== -->\n" + await c.evaluate("e => e.outerHTML"))
+    except Exception as e:
+        parts.append(f"<!-- menu capture failed: {e} -->")
+
+    with contextlib.suppress(Exception):
+        await page.keyboard.press("Escape")
+
+    out = paths().logs / f"{account_id}-onedrive-download-probe.html"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n\n".join(parts), encoding="utf-8", errors="replace")
+    ui.info(SOURCE, f"download-control probe saved: {out}")
