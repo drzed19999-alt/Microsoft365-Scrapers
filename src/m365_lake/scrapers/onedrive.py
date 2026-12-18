@@ -514,18 +514,59 @@ async def _download_row(page, row_key: str, account_id: str) -> dict | None:
         log.debug("row %s vanished before download", row_key)
         return None
 
-    # Clear any prior selection so nothing becomes a multi-item zip, and clear
-    # the fixed Fluent overlay layer that otherwise swallows every click.
-    await _dismiss_blocking_layers(page)
+    # Consecutive downloads can race — a prior file's menu/overlay is still
+    # settling when the next click fires — which shows up as an occasional "no
+    # download produced" or a 0-byte file. Retry, clearing menus/overlays between
+    # tries, and NEVER accept an empty or zip download (store no bad blob).
+    for attempt in range(3):
+        await _dismiss_blocking_layers(page)
+        dl = await _attempt_download(page, row)
+        # Leave the grid clean so the next file (or retry) starts from a known state.
+        with contextlib.suppress(Exception):
+            await page.keyboard.press("Escape")
 
+        if dl is None:
+            await page.wait_for_timeout(500)
+            continue
+
+        suggested = dl.suggested_filename
+        # A .zip we didn't ask for means a multi-select slipped through.
+        if suggested.lower().endswith(".zip"):
+            log.debug("got a zip for %s — selection leaked, retrying", row_key)
+            await page.wait_for_timeout(500)
+            continue
+
+        target = paths().downloads(account_id) / suggested
+        await dl.save_as(str(target))
+        raw = Path(target).read_bytes()
+        if not raw:  # 0-byte / partial download — drop it and retry
+            log.debug("0-byte download for %s (attempt %d) — retrying", row_key, attempt + 1)
+            with contextlib.suppress(Exception):
+                Path(target).unlink()
+            await page.wait_for_timeout(700)
+            continue
+
+        return {
+            "filename": suggested,
+            "byte_size": len(raw),
+            "data_b64": base64.b64encode(raw).decode("ascii"),
+        }
+
+    return None
+
+
+async def _attempt_download(page, row):
+    """One download attempt across three overlay-proof paths (dispatch clicks):
+    the per-row ⋯ menu, checkbox selection + command bar, and the right-click
+    context menu. Returns a Playwright Download or None."""
     dl = None
 
     # Path 1 (preferred): the per-row "More Actions" (⋯) menu → Download. The ⋯
-    # button is already rendered (heroCommands has the 'show' class), so we don't
-    # need to hover. We dispatch the click straight to the element instead of a
-    # real mouse click: OneDrive overlays the grid with a fixed ms-Layer portal
-    # that intercepts pointer events, so a coordinate click lands on the overlay
-    # and nothing happens — dispatch bypasses hit-testing and reaches the button.
+    # button is already rendered (heroCommands has the 'show' class), so no hover
+    # is needed. The click is dispatched to the element instead of a coordinate
+    # click: OneDrive overlays the grid with a fixed ms-Layer portal that
+    # intercepts pointer events, so a real click lands on the overlay and does
+    # nothing — dispatch bypasses hit-testing and reaches the button.
     try:
         more = row.locator(MORE_ACTIONS).first
         if await more.count():
@@ -562,22 +603,7 @@ async def _download_row(page, row_key: str, account_id: str) -> dict | None:
         except Exception as e:
             log.debug("context-menu download failed: %s", e)
 
-    if dl is None:
-        return None
-    suggested = dl.suggested_filename
-    # A .zip we didn't ask for means a multi-select slipped through — reject it so
-    # we never store a mislabeled blob.
-    if suggested.lower().endswith(".zip"):
-        log.debug("got a zip for %s — selection leaked, skipping", row_key)
-        return None
-    target = paths().downloads(account_id) / suggested
-    await dl.save_as(str(target))
-    raw = Path(target).read_bytes()
-    return {
-        "filename": suggested,
-        "byte_size": len(raw),
-        "data_b64": base64.b64encode(raw).decode("ascii"),
-    }
+    return dl
 
 
 async def _click_download_button(page):
