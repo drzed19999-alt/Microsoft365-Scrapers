@@ -166,8 +166,100 @@ class BrowserSession:
         return await self.context.new_page()
 
 
+# Hosts to collect cookies from after an interactive sign-in. Each Microsoft
+# service mints its own per-host auth cookies, so every one must be visited once
+# while signed in. _auto_harvest walks these for the user (pure navigation +
+# silent SSO — no credentials are ever entered by the tool).
+PERSONAL_HARVEST: list[tuple[str, str]] = [
+    ("https://outlook.live.com/mail/", ""),
+    ("https://outlook.live.com/people/", ""),
+    ("https://outlook.live.com/calendar/", ""),
+    ("https://onedrive.live.com/", ""),
+    ("https://lists.live.com/", ""),
+    ("https://teams.live.com/", "Teams"),
+    ("https://to-do.live.com/tasks/", "To Do — own sign-in"),
+    ("https://copilot.microsoft.com/", "Copilot — own sign-in"),
+]
+WORK_HARVEST: list[tuple[str, str]] = [
+    ("https://outlook.office.com/mail/", ""),
+    ("https://outlook.office.com/people/", ""),
+    ("https://outlook.office.com/calendar/", ""),
+    ("https://www.office.com/launch/onedrive?auth=2", ""),
+    ("https://www.office.com/launch/sharepoint?auth=2", ""),
+    ("https://www.office.com/launch/lists?auth=2", ""),
+    ("https://teams.microsoft.com/", ""),
+    ("https://to-do.office.com/tasks/", ""),
+    ("https://m365.cloud.microsoft/chat/", "Copilot"),
+]
+
+
+async def _wait_signed_in(page, *, max_wait_s: int = 300) -> bool:
+    """Block until the user has finished signing in — the page leaves the login
+    hosts (login.live.com / login.microsoftonline.com / login.microsoft.com) and
+    stays off them for a few seconds. Returns False on timeout or if the window
+    is closed first."""
+    import time as _t
+
+    deadline = _t.monotonic() + max_wait_s
+    stable = 0
+    while _t.monotonic() < deadline:
+        try:
+            url = page.url
+        except Exception:
+            return False  # window closed
+        if url and not is_login_redirect(url) and "about:blank" not in url:
+            stable += 1
+            if stable >= 3:  # ~3s continuously off the login hosts
+                return True
+        else:
+            stable = 0
+        try:
+            await page.wait_for_timeout(1000)
+        except Exception:
+            return False  # window closed mid-wait
+    return False
+
+
+async def _auto_harvest(page, harvest: list[tuple[str, str]]) -> None:
+    """Visit every host once while signed in so each service's cookies land in
+    storage_state. Pure navigation and silent SSO; the tool never types a
+    password. To Do / Copilot gate behind a Sign-in button, which is clicked to
+    kick off their silent SSO (still no credentials entered here)."""
+    for url, _note in harvest:
+        try:
+            await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+            await page.wait_for_timeout(2500)
+            if is_login_redirect(page.url):
+                with contextlib.suppress(Exception):
+                    await complete_sso_tile(page)
+            # Services with their own signed-out landing page: click Sign in to
+            # start SSO (we already hold the account session).
+            if any(h in url for h in ("to-do", "copilot")):
+                for sel in (
+                    "button:has-text('Sign in')", "button:has-text('Se connecter')",
+                    "a:has-text('Sign in')", "a:has-text('Se connecter')",
+                    "[data-testid='signInButton']",
+                ):
+                    try:
+                        b = page.locator(sel).first
+                        if await b.count() and await b.is_visible():
+                            await b.click(timeout=3000)
+                            await page.wait_for_timeout(3000)
+                            if is_login_redirect(page.url):
+                                with contextlib.suppress(Exception):
+                                    await complete_sso_tile(page)
+                            break
+                    except Exception:
+                        continue
+            tag = "ok" if not is_login_redirect(page.url) else "NOT signed in — do it in the window"
+            print(f"    - {url}  [{tag}]", flush=True)
+        except Exception as e:
+            print(f"    - {url}  (skipped: {str(e).splitlines()[0]})", flush=True)
+
+
 async def interactive_login(account_id: str, *, proxy_override: str | None = None) -> None:
-    """Open a window; the user signs in; cookies are saved on window close."""
+    """Open a window; the user signs in; the tool then auto-collects every host's
+    cookies and saves them (also re-saved on window close)."""
     state_path = paths().storage_state(account_id)
     state_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -217,41 +309,54 @@ async def interactive_login(account_id: str, *, proxy_override: str | None = Non
             )
             with contextlib.suppress(Exception):
                 await page.goto("about:blank")
+        harvest = PERSONAL_HARVEST if atype == "personal" else WORK_HARVEST
         if atype == "personal":
-            tour = (
-                "Sign in with your personal Microsoft account, then open EACH of\n"
-                "these at least once (so we collect every host's cookies):\n"
-                "  - https://outlook.live.com/mail/\n"
-                "  - https://outlook.live.com/people/\n"
-                "  - https://outlook.live.com/calendar/\n"
-                "  - https://onedrive.live.com/\n"
-                "  - https://lists.live.com/\n"
-                "  - https://teams.live.com/        (Teams for personal)\n"
-                "  - https://to-do.live.com/tasks/  (To Do for personal)\n"
-                "  - https://copilot.microsoft.com/ (click Sign in / Se connecter once!)\n"
-                "then close the window. To Do and Copilot need their own sign-in,\n"
-                "so don't skip them if you want those scraped.\n"
+            print(
+                "\nSign in with your personal Microsoft account in the window.\n"
+                "I'll then open every host automatically to collect its cookies —\n"
+                "you don't have to click through them. Hosts I'll collect:",
+                flush=True,
             )
         else:
-            tour = (
-                "Sign in with your work/school account (tick 'Stay signed in'),\n"
-                "then open EACH of these at least once (so we collect every\n"
-                "tenant host's cookies), then close the window:\n"
-                "  - https://outlook.office.com/mail/\n"
-                "  - https://outlook.office.com/people/\n"
-                "  - https://outlook.office.com/calendar/\n"
-                "  - https://www.office.com/launch/onedrive?auth=2\n"
-                "  - https://www.office.com/launch/sharepoint?auth=2\n"
-                "  - https://www.office.com/launch/lists?auth=2\n"
-                "  - https://teams.microsoft.com/\n"
-                "  - https://to-do.office.com/tasks/\n"
-                "  - https://m365.cloud.microsoft/chat/   (Copilot)\n"
+            print(
+                "\nSign in with your work/school account in the window (tick\n"
+                "'Stay signed in'). I'll then open every tenant host automatically\n"
+                "to collect its cookies. Hosts I'll collect:",
+                flush=True,
             )
-        print("\n" + tour, flush=True)
-        try:
+        for url, note in harvest:
+            print(f"  - {url}" + (f"   ({note})" if note else ""), flush=True)
+        if atype == "personal":
+            print(
+                "\nNote: To Do and Copilot gate behind a 'Sign in' button — I click it\n"
+                "for you, but if Microsoft then asks for your password or to pick an\n"
+                "account, do that in the window.",
+                flush=True,
+            )
+
+        # Wait for sign-in to complete, then walk every host automatically.
+        signed_in = await _wait_signed_in(page)
+        if signed_in:
+            print("\nsigned in — collecting cookies from every host…", flush=True)
+            with contextlib.suppress(Exception):
+                await _auto_harvest(page, harvest)
+            with contextlib.suppress(Exception):
+                await ctx.storage_state(path=str(state_path))
+            print(
+                "\ncookies saved. You can close the window now (anything else you\n"
+                "open before closing is saved too).",
+                flush=True,
+            )
+        else:
+            print(
+                "\n(couldn't detect sign-in automatically — open the hosts above\n"
+                "yourself, then close the window.)",
+                flush=True,
+            )
+
+        # Final save on window close — captures any extra manual visits.
+        with contextlib.suppress(Exception):
             await page.wait_for_event("close", timeout=0)
-        except Exception:
-            pass
         with contextlib.suppress(Exception):
             await ctx.storage_state(path=str(state_path))
         await browser.close()
