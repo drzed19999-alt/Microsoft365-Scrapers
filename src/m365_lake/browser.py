@@ -51,12 +51,17 @@ def is_login_redirect(url: str) -> bool:
     return any(host in url for host in LOGIN_REDIRECT_HOSTS) or "/login" in url
 
 
-async def goto_or_fail(page, url: str, *, timeout: int = 60_000) -> None:
-    """Navigate; retry transient HTTP/2 resets; complete silent/tile SSO; raise CookiesExpired if stuck on sign-in."""
+async def goto_or_fail(page, url: str, *, timeout: int = 60_000, wait_until: str = "domcontentloaded") -> None:
+    """Navigate; retry transient HTTP/2 resets; complete silent/tile SSO; raise CookiesExpired if stuck on sign-in.
+
+    wait_until defaults to 'domcontentloaded'; heavy PWAs (Teams) can pass
+    'commit' so the call returns once navigation starts and readiness is polled
+    separately instead of blocking on a load event that may never fire.
+    """
     last_err: Exception | None = None
     for attempt in range(2):
         try:
-            await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+            await page.goto(url, wait_until=wait_until, timeout=timeout)
             last_err = None
             break
         except Exception as e:

@@ -130,10 +130,25 @@ async def _gather(ctx, browser, report, seen, budget, url) -> ScrapeReport:
     ui.step(SOURCE, f"navigating to {url}")
     page = await browser.new_page()
     try:
-        await goto_or_fail(page, url)
+        # teams.live.com is a heavy PWA that often never reaches
+        # 'domcontentloaded' in time; commit as soon as navigation starts and
+        # let _wait_until_ready poll for the app UI instead.
+        await goto_or_fail(page, url, wait_until="commit", timeout=90_000)
     except CookiesExpired as e:
         ui.err(SOURCE, "cookies expired — re-run `m365-lake login`")
         report.errors.append(f"cookies_expired: {e}")
+        with contextlib.suppress(Exception):
+            await page.close()
+        return report
+    except Exception as e:
+        # A navigation timeout/failure must not crash the whole scrape with a
+        # traceback — Teams is best-effort (needs a connected, unlocked desktop).
+        ui.warn(SOURCE, "Teams didn't load in time — it's a heavy PWA and needs a "
+                        "connected, unlocked desktop. Skipping (retry while connected, "
+                        "or it may simply be empty).")
+        report.errors.append(f"teams_nav_failed: {str(e).splitlines()[0]}")
+        with contextlib.suppress(Exception):
+            await page.close()
         return report
 
     ui.info(SOURCE, "waiting for Teams PWA to finish booting (can take 30s+)…")

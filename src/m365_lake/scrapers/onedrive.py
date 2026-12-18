@@ -9,6 +9,7 @@ Narration goes through m365_lake.log_ui so you can watch what happens.
 from __future__ import annotations
 
 import base64
+import contextlib
 import logging
 import re
 from pathlib import Path
@@ -165,6 +166,7 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
 
     ui.ok(SOURCE, f"root level: {len(entries)} entries")
 
+    dumped_on_fail = False
     async for entry in _walk_entries(page, entries, path="/", folder_id="root"):
         if budget is not None and budget <= 0:
             break
@@ -197,6 +199,15 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
                 ui.ok(SOURCE, f"  ↳ {payload['byte_size']} bytes → blob")
             else:
                 ui.warn(SOURCE, f"  ↳ no download produced for {entry['name']}")
+                # First failure: save the page DOM so the Download control for
+                # this OneDrive UI/locale can be pinned from real markup instead
+                # of guessed. (Downloads work on the EN UI; some FR/newer builds
+                # expose the per-row menu differently.)
+                if not dumped_on_fail:
+                    dumped_on_fail = True
+                    with contextlib.suppress(Exception):
+                        await _dump_dom(page, ctx.account_id)
+                    ui.info(SOURCE, "saved a DOM dump to pin the download control for this UI")
         except Exception as e:
             ui.err(SOURCE, f"  ↳ download failed: {e}")
             report.errors.append(f"download {iid}: {e}")
