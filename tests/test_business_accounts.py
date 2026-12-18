@@ -14,7 +14,15 @@ from unittest.mock import AsyncMock, patch
 
 from m365_lake import browser as b_mod
 from m365_lake import cli
-from m365_lake.config import UNPINNED_WORK_SOURCES, save_profile, surface_url
+from m365_lake.config import (
+    UNPINNED_WORK_SOURCES,
+    mask_proxy,
+    parse_proxy,
+    resolve_proxy,
+    save_machine_proxy,
+    save_profile,
+    surface_url,
+)
 from m365_lake.scrapers import copilot, onedrive, outlook, outlook_selectors, sharepoint, todo
 
 
@@ -52,7 +60,7 @@ class BusinessAccountTests(unittest.TestCase):
 
         captured: list[str] = []
 
-        async def fake_run(account_id, display, sources, max_items, full, headless):
+        async def fake_run(account_id, display, sources, max_items, full, headless, **kwargs):
             captured.extend(sources)
             return []
 
@@ -203,6 +211,50 @@ class BusinessAccountTests(unittest.TestCase):
         self.assertIsNotNone(m2)
         assert m2 is not None
         self.assertEqual(m2.group(1), "thread_99abc")
+
+    def test_parse_and_resolve_proxy_formats(self) -> None:
+        p1 = parse_proxy("http://alice:s3cr3t@1.2.3.4:8080")
+        self.assertEqual(p1["server"], "http://1.2.3.4:8080")
+        self.assertEqual(p1["username"], "alice")
+        self.assertEqual(p1["password"], "s3cr3t")
+        self.assertIn("127.0.0.1", p1["bypass"])
+        self.assertEqual(mask_proxy(p1), "http://alice:***@1.2.3.4:8080")
+
+        p2 = parse_proxy("5.6.7.8:3128:bob:p:a:s:s")
+        self.assertEqual(p2["server"], "http://5.6.7.8:3128")
+        self.assertEqual(p2["username"], "bob")
+        self.assertEqual(p2["password"], "p:a:s:s")
+
+        p3 = parse_proxy("socks5://9.9.9.9:1080")
+        self.assertEqual(p3["server"], "socks5://9.9.9.9:1080")
+        self.assertNotIn("username", p3)
+
+        save_machine_proxy("10.0.0.1:8888:u1:pw1")
+        resolved = resolve_proxy("acme")
+        self.assertIsNotNone(resolved)
+        assert resolved is not None
+        self.assertEqual(resolved["server"], "http://10.0.0.1:8888")
+        self.assertIsNone(resolve_proxy("acme", override="direct"))
+
+        rc = cli.main(["proxy", "--clear"])
+        self.assertEqual(rc, 0)
+        self.assertIsNone(resolve_proxy("acme"))
+
+    def test_logout_clears_storage_state_and_wipes(self) -> None:
+        save_profile("acme", account_type="personal")
+        st = Path(self._tmp.name) / "profiles" / "acme" / "storage_state.json"
+        st.write_text('{"cookies":[1]}')
+        self.assertTrue(st.is_file())
+
+        rc = cli.main(["logout", "acme"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(st.is_file())
+
+        st.write_text('{"cookies":[1]}')
+        with patch.object(cli, "cmd_stop", lambda _args: 0):
+            rc2 = cli.main(["logout", "--all", "--wipe"])
+        self.assertEqual(rc2, 0)
+        self.assertFalse(Path(self._tmp.name).exists())
 
 
 if __name__ == "__main__":

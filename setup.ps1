@@ -12,7 +12,9 @@
 #>
 [CmdletBinding()]
 param(
-    [switch]$Dev    # also install the dev/test extras (pytest)
+    [switch]$Dev,           # also install the dev/test extras (pytest)
+    [string]$Proxy = "",    # optional proxy to save (http://user:pass@host:port or host:port:user:pass)
+    [switch]$NoProxyPrompt  # skip the interactive proxy prompt at the end of setup
 )
 
 $ErrorActionPreference = "Stop"
@@ -49,7 +51,18 @@ if (-not $py) {
 
 # --- 2. create the virtual environment ------------------------------------
 Write-Step "Creating .venv"
-if (-not (Test-Path ".\.venv\Scripts\python.exe")) {
+$needVenv = -not (Test-Path ".\.venv\Scripts\python.exe")
+if (-not $needVenv -and (Test-Path ".\.venv\Scripts\activate.bat")) {
+    # Detect a moved/copied .venv whose hardcoded VIRTUAL_ENV path no longer matches $PSScriptRoot.
+    $actText = Get-Content -Raw ".\.venv\Scripts\activate.bat" -ErrorAction SilentlyContinue
+    $expectedVenv = Join-Path $PSScriptRoot ".venv"
+    if ($actText -and ($actText -notlike "*$expectedVenv*")) {
+        Write-Host "    .venv was moved from another path - recreating in place" -ForegroundColor Yellow
+        Remove-Item ".\.venv" -Recurse -Force
+        $needVenv = $true
+    }
+}
+if ($needVenv) {
     & $py[0] @($py[1..($py.Count-1)]) -m venv .venv
 } else {
     Write-Host "    .venv already exists - reusing" -ForegroundColor Green
@@ -66,7 +79,28 @@ if ($Dev) { & $vpy -m pip install -e ".[dev]" } else { & $vpy -m pip install -e 
 Write-Step "Installing the Chromium browser for Playwright"
 & $vpy -m playwright install chromium
 
-# --- 4. done --------------------------------------------------------------
+# --- 4. optional M365 browser proxy (saved after downloads so 0 proxy GB used) ---
+if ($Proxy) {
+    Write-Step "Configuring M365 browser proxy"
+    & $vpy -m m365_lake proxy $Proxy --check
+} elseif (-not $NoProxyPrompt -and [Environment]::UserInteractive) {
+    Write-Step "Optional M365 browser proxy (only browser login/scrape uses it)"
+    & $vpy -m m365_lake proxy
+    $entered = Read-Host "Proxy for M365 browser (http://user:pass@host:port or host:port:user:pass, 'clear' to remove, Enter to skip/keep)"
+    if ($entered -and $entered.Trim()) {
+        $val = $entered.Trim()
+        if ($val.ToLower() -eq "clear") {
+            & $vpy -m m365_lake proxy --clear
+        } else {
+            & $vpy -m m365_lake proxy $val --check
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "    Proxy save/check had an issue - you can update it anytime with: m365-lake proxy <proxy> --check" -ForegroundColor Yellow
+            }
+        }
+    }
+}
+
+# --- 5. done --------------------------------------------------------------
 Write-Host "`n==================================================" -ForegroundColor Green
 Write-Host " Setup complete." -ForegroundColor Green
 Write-Host "==================================================" -ForegroundColor Green
@@ -85,6 +119,10 @@ Next steps (run inside this folder):
 
   4. Browse it:
        m365-lake viewer
+
+  5. Change/check/clear proxy anytime:
+       m365-lake proxy http://user:pass@host:port --check
+       m365-lake proxy --clear
 
 The data lake is stored in:  $env:USERPROFILE\.m365-lake
 To put it elsewhere, set M365_LAKE_HOME before running any command.

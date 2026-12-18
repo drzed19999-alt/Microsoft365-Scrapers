@@ -17,7 +17,14 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any
 
-from m365_lake.config import LOGIN_REDIRECT_HOSTS, URLS, account_type, paths
+from m365_lake.config import (
+    LOGIN_REDIRECT_HOSTS,
+    URLS,
+    account_type,
+    mask_proxy,
+    paths,
+    resolve_proxy,
+)
 
 log = logging.getLogger("m365_lake.browser")
 
@@ -85,11 +92,14 @@ class BrowserSession:
         *,
         headless: bool = True,
         disable_http2: bool = False,
+        proxy_override: str | None = None,
     ) -> None:
         self.account_id = account_id
         self.account_type = account_type(account_id)
         self.headless = headless
         self.disable_http2 = disable_http2
+        self.proxy_override = proxy_override
+        self.proxy = resolve_proxy(account_id, override=proxy_override)
         self._pw = None
         self._browser = None
         self._context = None
@@ -99,10 +109,13 @@ class BrowserSession:
         launch_args = ["--disable-blink-features=AutomationControlled"]
         if self.disable_http2:
             launch_args.append("--disable-http2")
-        self._browser = await self._pw.chromium.launch(
-            headless=self.headless,
-            args=launch_args,
-        )
+        launch_kwargs: dict[str, Any] = {
+            "headless": self.headless,
+            "args": launch_args,
+        }
+        if self.proxy:
+            launch_kwargs["proxy"] = self.proxy
+        self._browser = await self._pw.chromium.launch(**launch_kwargs)
         ver = getattr(self._browser, "version", "") or "131.0.0.0"
         ua = (
             f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -146,22 +159,28 @@ class BrowserSession:
         return await self.context.new_page()
 
 
-async def interactive_login(account_id: str) -> None:
+async def interactive_login(account_id: str, *, proxy_override: str | None = None) -> None:
     """Open a window; the user signs in; cookies are saved on window close."""
     state_path = paths().storage_state(account_id)
     state_path.parent.mkdir(parents=True, exist_ok=True)
 
     atype = account_type(account_id)
     login_url = URLS[atype]["login"]
+    proxy = resolve_proxy(account_id, override=proxy_override)
 
     async_playwright = _playwright()
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=False)
+        launch_kwargs: dict[str, Any] = {"headless": False}
+        if proxy:
+            launch_kwargs["proxy"] = proxy
+        browser = await pw.chromium.launch(**launch_kwargs)
         ctx = await browser.new_context(
             storage_state=str(state_path) if state_path.is_file() else None,
             viewport={"width": 1280, "height": 900},
             accept_downloads=True,
         )
+        if proxy:
+            print(f"proxy active: {mask_proxy(proxy)}", flush=True)
         page = await ctx.new_page()
         await page.goto(login_url)
         if atype == "personal":
@@ -323,3 +342,38 @@ async def download_to_blob(page, trigger, *, ingest_client, account_id: str) -> 
     tmp = paths().downloads(account_id) / download.suggested_filename
     await download.save_as(str(tmp))
     return {"path": tmp, "filename": download.suggested_filename}
+
+
+async def check_proxy_exit_ip(proxy: dict[str, str] | None, *, timeout_ms: int = 20_000) -> str:
+    """Launch headless Chromium with `proxy` and return the detected public exit IP."""
+    import json as _json
+
+    async_playwright = _playwright()
+    async with async_playwright() as pw:
+        launch_kwargs: dict[str, Any] = {"headless": True}
+        if proxy:
+            launch_kwargs["proxy"] = proxy
+        browser = await pw.chromium.launch(**launch_kwargs)
+        try:
+            ctx = await browser.new_context()
+            page = await ctx.new_page()
+            last_err: Exception | None = None
+            for probe_url, is_json in (
+                ("https://api.ipify.org?format=json", True),
+                ("https://ifconfig.me/ip", False),
+            ):
+                try:
+                    await page.goto(probe_url, wait_until="domcontentloaded", timeout=timeout_ms)
+                    raw = (await page.inner_text("body", timeout=5000)).strip()
+                    if is_json:
+                        ip = (_json.loads(raw).get("ip") or "").strip()
+                    else:
+                        ip = raw.splitlines()[0].strip()
+                    if ip:
+                        return ip
+                except Exception as e:
+                    last_err = e
+                    continue
+            raise RuntimeError(f"could not determine exit IP via {mask_proxy(proxy)}: {last_err}")
+        finally:
+            await browser.close()

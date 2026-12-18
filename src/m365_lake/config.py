@@ -6,9 +6,11 @@ subsequent scrapes.
 """
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import unquote
 
 INGEST_HOST = "127.0.0.1"
 INGEST_PORT = 8765
@@ -97,6 +99,10 @@ class Paths:
         return self.root / "lake.db"
 
     @property
+    def config_json(self) -> Path:
+        return self.root / "config.json"
+
+    @property
     def profiles(self) -> Path:
         return self.root / "profiles"
 
@@ -160,3 +166,173 @@ def account_type(account_id: str) -> str:
 def surface_url(account_id: str, surface: str) -> str | None:
     """Return the correct landing URL for one surface for this account type."""
     return URLS[account_type(account_id)].get(surface)
+
+
+PROXY_BYPASS = "127.0.0.1,localhost,::1"
+_DIRECT_TOKENS = {"", "none", "direct", "off", "clear", "false"}
+
+
+def parse_proxy(raw: str) -> dict[str, str]:
+    """Parse common proxy formats into a Playwright ProxySettings dict.
+
+    Accepted formats:
+      - http://user:pass@host:port  (or https://, socks5://, socks4://)
+      - http://host:port
+      - user:pass@host:port         (assumes http://)
+      - host:port:user:pass         (assumes http://)
+      - host:port                   (assumes http://)
+    """
+    s = (raw or "").strip()
+    if not s:
+        raise ValueError("empty proxy string")
+
+    scheme = "http"
+    rest = s
+    if "://" in s:
+        scheme_part, rest = s.split("://", 1)
+        scheme = scheme_part.strip().lower()
+        if scheme == "socks":
+            scheme = "socks5"
+        if scheme not in ("http", "https", "socks5", "socks4"):
+            raise ValueError(
+                f"unsupported proxy scheme {scheme!r} (expected http, https, socks5, or socks4)"
+            )
+
+    # Strip any trailing slash/path pasted from a URL.
+    rest = rest.split("/", 1)[0].strip()
+    if not rest:
+        raise ValueError(f"missing proxy host:port in {raw!r}")
+
+    username: str | None = None
+    password: str | None = None
+
+    if "@" in rest:
+        # rsplit on the LAST '@' so raw passwords containing '@' still parse cleanly.
+        userinfo, hostport = rest.rsplit("@", 1)
+        if ":" in userinfo:
+            u, pw = userinfo.split(":", 1)
+            username, password = unquote(u), unquote(pw)
+        else:
+            username, password = unquote(userinfo), ""
+    else:
+        # Check for host:port:user:pass (4 colon-separated parts, no IPv6 brackets).
+        if not rest.startswith("[") and rest.count(":") >= 3:
+            h, p, u, pw = rest.split(":", 3)
+            if not p.isdigit():
+                raise ValueError(f"invalid port {p!r} in {raw!r}")
+            hostport = f"{h}:{p}"
+            username, password = u, pw
+        else:
+            hostport = rest
+
+    # Split host and port (supporting bracketed IPv6 like [::1]:8080).
+    if hostport.startswith("["):
+        if "]:" not in hostport:
+            raise ValueError(f"missing port in proxy {raw!r} (expected [ipv6]:port)")
+        host_inner, port_str = hostport[1:].split("]:", 1)
+        host = f"[{host_inner}]"
+    else:
+        if ":" not in hostport:
+            raise ValueError(f"missing port in proxy {raw!r} (expected host:port)")
+        host, port_str = hostport.rsplit(":", 1)
+
+    host = host.strip()
+    port_str = port_str.strip()
+    if not host:
+        raise ValueError(f"missing host in proxy {raw!r}")
+    if not port_str.isdigit() or not (1 <= int(port_str) <= 65535):
+        raise ValueError(f"invalid port {port_str!r} in proxy {raw!r} (expected 1..65535)")
+
+    out: dict[str, str] = {
+        "server": f"{scheme}://{host}:{int(port_str)}",
+        "bypass": PROXY_BYPASS,
+    }
+    if username is not None and username != "":
+        out["username"] = username
+        out["password"] = password or ""
+    return out
+
+
+def mask_proxy(proxy: dict | None) -> str:
+    """Format a Playwright proxy dict for logs/UI without exposing the password."""
+    if not proxy or not proxy.get("server"):
+        return "none (direct)"
+    srv = proxy["server"]
+    user = proxy.get("username")
+    if not user:
+        return srv
+    if "://" in srv:
+        scheme, rest = srv.split("://", 1)
+        return f"{scheme}://{user}:***@{rest}"
+    return f"{user}:***@{srv}"
+
+
+def load_global_config() -> dict:
+    p = paths().config_json
+    if not p.is_file():
+        return {}
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_global_config(**fields) -> dict:
+    p = paths().config_json
+    p.parent.mkdir(parents=True, exist_ok=True)
+    data = load_global_config()
+    for k, v in fields.items():
+        if v is None:
+            data.pop(k, None)
+        else:
+            data[k] = v
+    p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return data
+
+
+def save_machine_proxy(raw: str | None) -> dict[str, str] | None:
+    """Validate and save (or clear) the machine-wide proxy in config.json."""
+    if raw is None or raw.strip().lower() in _DIRECT_TOKENS:
+        save_global_config(proxy=None)
+        return None
+    parsed = parse_proxy(raw)
+    save_global_config(proxy=parsed)
+    return parsed
+
+
+def resolve_proxy(account_id: str | None = None, *, override: str | None = None) -> dict[str, str] | None:
+    """Resolve active Playwright proxy settings.
+
+    Precedence:
+      1. Explicit `override` ("none"/"direct" disables proxy for this run)
+      2. M365_LAKE_PROXY environment variable
+      3. Per-account profile.json["proxy"] (string or dict)
+      4. Machine-wide config.json["proxy"] (string or dict)
+    """
+    if override is not None:
+        if override.strip().lower() in _DIRECT_TOKENS:
+            return None
+        return parse_proxy(override)
+
+    env_val = os.environ.get("M365_LAKE_PROXY")
+    if env_val is not None and env_val.strip():
+        if env_val.strip().lower() in _DIRECT_TOKENS:
+            return None
+        return parse_proxy(env_val)
+
+    if account_id:
+        prof_proxy = load_profile(account_id).get("proxy")
+        if isinstance(prof_proxy, dict) and prof_proxy.get("server"):
+            return prof_proxy
+        if isinstance(prof_proxy, str) and prof_proxy.strip():
+            if prof_proxy.strip().lower() not in _DIRECT_TOKENS:
+                return parse_proxy(prof_proxy)
+
+    glob_proxy = load_global_config().get("proxy")
+    if isinstance(glob_proxy, dict) and glob_proxy.get("server"):
+        return glob_proxy
+    if isinstance(glob_proxy, str) and glob_proxy.strip():
+        if glob_proxy.strip().lower() not in _DIRECT_TOKENS:
+            return parse_proxy(glob_proxy)
+
+    return None

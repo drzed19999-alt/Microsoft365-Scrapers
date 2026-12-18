@@ -185,6 +185,7 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
                 ctx.account_id,
                 headless=getattr(ctx.browser, "headless", True),
                 disable_http2=True,
+                proxy_override=getattr(ctx.browser, "proxy_override", None),
             )
             await h1_session.__aenter__()
             page = await h1_session.new_page()

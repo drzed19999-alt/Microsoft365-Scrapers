@@ -14,8 +14,10 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Dest   = (Join-Path $env:USERPROFILE 'Microsoft365-Scrapers'),
-    [string]$ZipUrl = 'https://github.com/drzed19999-alt/Microsoft365-Scrapers/archive/refs/heads/main.zip'
+    [string]$Dest          = (Join-Path $env:USERPROFILE 'Microsoft365-Scrapers'),
+    [string]$ZipUrl        = 'https://github.com/drzed19999-alt/Microsoft365-Scrapers/archive/refs/heads/main.zip',
+    [string]$Proxy         = '',
+    [switch]$NoProxyPrompt
 )
 
 $ErrorActionPreference = 'Stop'
@@ -104,6 +106,9 @@ Write-Host "    extracted into $Dest" -ForegroundColor Green
 
 # --- 3. Hand off to setup.ps1 ---------------------------------------------
 Write-Step 'Running setup.ps1'
-& powershell -ExecutionPolicy Bypass -File (Join-Path $Dest 'setup.ps1')
+$setupArgs = @('-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Dest 'setup.ps1'))
+if ($Proxy) { $setupArgs += @('-Proxy', $Proxy) }
+if ($NoProxyPrompt) { $setupArgs += '-NoProxyPrompt' }
+& powershell @setupArgs
 
 Write-Host "`nBootstrap finished. Project is in: $Dest" -ForegroundColor Green

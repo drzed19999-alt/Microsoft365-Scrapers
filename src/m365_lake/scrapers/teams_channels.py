@@ -102,7 +102,11 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
     if getattr(ctx.browser, "headless", False):
         ui.info(SOURCE, "Teams needs a visible window — opening one (auto --show)…")
         try:
-            own_session = BrowserSession(ctx.account_id, headless=False)
+            own_session = BrowserSession(
+                ctx.account_id,
+                headless=False,
+                proxy_override=getattr(ctx.browser, "proxy_override", None),
+            )
             await own_session.__aenter__()
             browser = own_session
         except Exception as e:

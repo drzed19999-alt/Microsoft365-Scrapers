@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -25,7 +26,12 @@ import webbrowser
 from typing import Iterable
 
 from m365_lake import log_ui as ui
-from m365_lake.browser import BrowserSession, PlaywrightMissing, interactive_login
+from m365_lake.browser import (
+    BrowserSession,
+    PlaywrightMissing,
+    check_proxy_exit_ip,
+    interactive_login,
+)
 from m365_lake.config import (
     ACCOUNT_TYPES,
     INGEST_HOST,
@@ -35,7 +41,10 @@ from m365_lake.config import (
     WORK_ONLY_SOURCES,
     account_type,
     load_profile,
+    mask_proxy,
     paths,
+    resolve_proxy,
+    save_machine_proxy,
     save_profile,
 )
 from m365_lake.scrapers import IngestClient, ScrapeContext, ScrapeReport
@@ -123,9 +132,16 @@ def cmd_login(args: argparse.Namespace) -> int:
     account_id = _slug(args.company)
     display = args.display_name or args.company
     atype = "personal" if args.personal else ("work" if args.work else args.type)
+    if getattr(args, "proxy", None):
+        try:
+            saved = save_machine_proxy(args.proxy)
+            ui.ok("proxy", f"saved machine proxy: {mask_proxy(saved)}")
+        except ValueError as e:
+            print(f"error: invalid proxy: {e}", file=sys.stderr)
+            return 2
     save_profile(account_id, display_name=display, account_type=atype)
     try:
-        asyncio.run(interactive_login(account_id))
+        asyncio.run(interactive_login(account_id, proxy_override=getattr(args, "proxy", None)))
     except PlaywrightMissing as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
@@ -140,10 +156,15 @@ async def _run_sources(
     max_items: int | None,
     full: bool,
     headless: bool,
+    proxy_override: str | None = None,
 ) -> list[ScrapeReport]:
     reports: list[ScrapeReport] = []
     try:
-        async with BrowserSession(account_id, headless=headless) as browser, IngestClient(INGEST_URL) as ic:
+        async with BrowserSession(
+            account_id,
+            headless=headless,
+            proxy_override=proxy_override,
+        ) as browser, IngestClient(INGEST_URL) as ic:
             ctx = ScrapeContext(
                 account_id=account_id,
                 display_name=display,
@@ -180,8 +201,15 @@ def cmd_scrape(args: argparse.Namespace) -> int:
 
     sources = ALL_SOURCES if args.source == "all" else [args.source]
     atype = account_type(account_id)
+    proxy_override = getattr(args, "proxy", None)
+    try:
+        active_proxy = resolve_proxy(account_id, override=proxy_override)
+    except ValueError as e:
+        print(f"error: invalid proxy: {e}", file=sys.stderr)
+        return 2
 
     ui.banner(f"m365-lake  scrape {account_id} ({display}, {atype})  → {', '.join(sources)}")
+    ui.info("proxy", mask_proxy(active_proxy))
 
     if atype == "personal":
         skipped = [s for s in sources if s.replace("-", "_") in WORK_ONLY_SOURCES]
@@ -195,8 +223,11 @@ def cmd_scrape(args: argparse.Namespace) -> int:
             ui.info(s, f"skipped on --source all (not yet pinned; run `--source {s}` to dump DOM)")
 
     _ensure_server_running()
+    run_kwargs = {"headless": not args.show}
+    if proxy_override is not None:
+        run_kwargs["proxy_override"] = proxy_override
     reports = asyncio.run(
-        _run_sources(account_id, display, sources, args.max_items, args.full, headless=not args.show)
+        _run_sources(account_id, display, sources, args.max_items, args.full, **run_kwargs)
     )
 
     print()
@@ -261,6 +292,56 @@ def cmd_reset(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_logout(args: argparse.Namespace) -> int:
+    """Delete saved Microsoft login cookies (and optionally wipe all scraped data)."""
+    root = paths().root
+    if args.all:
+        if args.wipe:
+            cmd_stop(args)
+            if root.exists():
+                shutil.rmtree(root, ignore_errors=True)
+            ui.ok("logout", f"wiped entire data lake + all saved logins at {root}")
+            return 0
+        removed = 0
+        if paths().profiles.is_dir():
+            for st in paths().profiles.glob("*/storage_state.json"):
+                st.unlink(missing_ok=True)
+                removed += 1
+        ui.ok("logout", f"removed saved login cookies for {removed} account(s)")
+        return 0
+
+    if not args.company:
+        print("error: specify a company name (`m365-lake logout acme`) or `--all`", file=sys.stderr)
+        return 2
+
+    account_id = _slug(args.company)
+    st = paths().storage_state(account_id)
+    if st.is_file():
+        st.unlink()
+        ui.ok("logout", f"deleted saved login cookies for '{account_id}'")
+    else:
+        ui.info("logout", f"no saved login cookies found for '{account_id}'")
+
+    if args.wipe:
+        if _server_alive():
+            try:
+                req = urllib.request.Request(
+                    INGEST_URL + "/reset",
+                    data=json.dumps({"account_id": account_id}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    resp.read()
+            except Exception:
+                pass
+        prof_dir = paths().profile(account_id)
+        if prof_dir.is_dir():
+            shutil.rmtree(prof_dir, ignore_errors=True)
+        ui.ok("logout", f"wiped profile & ingested data for '{account_id}'")
+    return 0
+
+
 def cmd_stop(args: argparse.Namespace) -> int:
     """Stop the background ingest server on Windows/Unix."""
     if not _server_alive():
@@ -303,10 +384,55 @@ def cmd_accounts(args: argparse.Namespace) -> int:
         return 2
     for a in data.get("accounts", []):
         atype = load_profile(a["account_id"]).get("account_type", "work")
+        px = mask_proxy(resolve_proxy(a["account_id"]))
         print(
             f"- {a['account_id']}  [{atype}]  {a['display_name']}  "
-            f"items={a['item_count']}  last_scraped={a.get('last_scraped_at')}"
+            f"items={a['item_count']}  proxy={px}  last_scraped={a.get('last_scraped_at')}"
         )
+    return 0
+
+
+def cmd_proxy(args: argparse.Namespace) -> int:
+    """View, set, test, or clear the machine-wide M365 browser proxy."""
+    if args.clear:
+        save_machine_proxy(None)
+        ui.ok("proxy", "cleared machine proxy (now using direct connection)")
+        if not args.check:
+            return 0
+
+    elif args.value is not None:
+        try:
+            saved = save_machine_proxy(args.value)
+        except ValueError as e:
+            print(f"error: invalid proxy: {e}", file=sys.stderr)
+            return 2
+        if saved and saved.get("server", "").startswith("socks") and saved.get("username"):
+            ui.warn(
+                "proxy",
+                "Chromium does not support username/password auth on SOCKS proxies; "
+                "use your provider's HTTP port (http://user:pass@host:port) if auth fails.",
+            )
+        ui.ok("proxy", f"saved machine proxy to {paths().config_json}: {mask_proxy(saved)}")
+
+    try:
+        current = resolve_proxy()
+    except ValueError as e:
+        print(f"error: invalid configured proxy: {e}", file=sys.stderr)
+        return 2
+
+    if args.value is None and not args.clear and not args.check:
+        print(f"active proxy: {mask_proxy(current)}  (config: {paths().config_json})")
+        return 0
+
+    if args.check:
+        ui.step("proxy", f"verifying exit IP via Chromium ({mask_proxy(current)})…")
+        try:
+            ip = asyncio.run(check_proxy_exit_ip(current))
+        except Exception as e:
+            ui.err("proxy", f"proxy check failed: {e}")
+            return 1
+        ui.ok("proxy", f"exit IP: {ip}  ({mask_proxy(current)})")
+
     return 0
 
 
@@ -324,6 +450,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="work/school account (default)")
     sp.add_argument("--type", choices=ACCOUNT_TYPES, default="work",
                     help=argparse.SUPPRESS)
+    sp.add_argument("--proxy", default=None,
+                    help="set & use proxy (http://user:pass@host:port or host:port:user:pass)")
     sp.set_defaults(func=cmd_login)
 
     sp = sub.add_parser("scrape", help="run scrapers for one company")
@@ -332,7 +460,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--max-items", type=int, default=None)
     sp.add_argument("--full", action="store_true", help="ignore seen-ids; re-fetch everything")
     sp.add_argument("--show", action="store_true", help="run with a visible browser window (debug)")
+    sp.add_argument("--proxy", default=None,
+                    help="override proxy for this run (or 'direct' to bypass)")
     sp.set_defaults(func=cmd_scrape)
+
+    sp = sub.add_parser("proxy", help="view, set, test, or clear the machine-wide browser proxy")
+    sp.add_argument("value", nargs="?", default=None,
+                    help="proxy (http://user:pass@host:port, host:port:user:pass, socks5://host:port)")
+    sp.add_argument("--check", action="store_true",
+                    help="launch headless Chromium and print the detected public exit IP")
+    sp.add_argument("--clear", action="store_true",
+                    help="remove the saved proxy and revert to direct connection")
+    sp.set_defaults(func=cmd_proxy)
 
     sp = sub.add_parser("schedule", help="install an OS scheduled task")
     sp.add_argument("company")
@@ -356,6 +495,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("company")
     sp.add_argument("--yes", action="store_true", help="confirm the deletion")
     sp.set_defaults(func=cmd_reset)
+
+    sp = sub.add_parser("logout", help="clear saved Microsoft login cookies (and optionally wipe data)")
+    sp.add_argument("company", nargs="?", default=None, help="company label (omit with --all)")
+    sp.add_argument("--all", action="store_true", help="log out every configured account on this machine")
+    sp.add_argument("--wipe", action="store_true",
+                    help="also delete scraped data/profile (with --all --wipe, deletes ~/.m365-lake completely)")
+    sp.set_defaults(func=cmd_logout)
 
     return p
 
