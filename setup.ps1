@@ -86,7 +86,7 @@ if ($Proxy) {
 } elseif (-not $NoProxyPrompt -and [Environment]::UserInteractive) {
     Write-Step "Optional M365 browser proxy (only browser login/scrape uses it)"
     & $vpy -m m365_lake proxy
-    $entered = Read-Host "Proxy for M365 browser (http://user:pass@host:port or host:port:user:pass, 'clear' to remove, Enter to skip/keep)"
+    $entered = Read-Host "Proxy for M365 browser (user:pass:host:port, host:port:user:pass, or http://user:pass@host:port; 'clear' to remove; Enter to skip/keep)"
     if ($entered -and $entered.Trim()) {
         $val = $entered.Trim()
         if ($val.ToLower() -eq "clear") {

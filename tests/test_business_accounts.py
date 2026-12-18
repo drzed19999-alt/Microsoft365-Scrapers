@@ -225,6 +225,11 @@ class BusinessAccountTests(unittest.TestCase):
         self.assertEqual(p2["username"], "bob")
         self.assertEqual(p2["password"], "p:a:s:s")
 
+        p2b = parse_proxy("user_abc-country-US-ssid-123:secretpass:proxy.example.io:17521")
+        self.assertEqual(p2b["server"], "http://proxy.example.io:17521")
+        self.assertEqual(p2b["username"], "user_abc-country-US-ssid-123")
+        self.assertEqual(p2b["password"], "secretpass")
+
         p3 = parse_proxy("socks5://9.9.9.9:1080")
         self.assertEqual(p3["server"], "socks5://9.9.9.9:1080")
         self.assertNotIn("username", p3)

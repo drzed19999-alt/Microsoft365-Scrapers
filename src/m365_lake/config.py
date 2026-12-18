@@ -180,6 +180,7 @@ def parse_proxy(raw: str) -> dict[str, str]:
       - http://host:port
       - user:pass@host:port         (assumes http://)
       - host:port:user:pass         (assumes http://)
+      - user:pass:host:port         (assumes http://)
       - host:port                   (assumes http://)
     """
     s = (raw or "").strip()
@@ -215,13 +216,38 @@ def parse_proxy(raw: str) -> dict[str, str]:
         else:
             username, password = unquote(userinfo), ""
     else:
-        # Check for host:port:user:pass (4 colon-separated parts, no IPv6 brackets).
+        # Check 4-part colon formats (no IPv6 brackets):
+        #   - host:port:user:pass  (2nd segment is numeric port and 1st looks like host/IP)
+        #   - user:pass:host:port  (last segment is numeric port and 3rd-from-right is host/IP)
         if not rest.startswith("[") and rest.count(":") >= 3:
-            h, p, u, pw = rest.split(":", 3)
-            if not p.isdigit():
-                raise ValueError(f"invalid port {p!r} in {raw!r}")
-            hostport = f"{h}:{p}"
-            username, password = u, pw
+            h1, p1, u1, pw1 = rest.split(":", 3)
+            userinfo2, h2, p2 = rest.rsplit(":", 2)
+            is_host_first = (
+                p1.isdigit()
+                and 1 <= int(p1) <= 65535
+                and ("." in h1 or h1.lower() == "localhost")
+            )
+            is_host_last = (
+                p2.isdigit()
+                and 1 <= int(p2) <= 65535
+                and ":" in userinfo2
+                and ("." in h2 or h2.lower() == "localhost")
+            )
+            if is_host_first and not (is_host_last and not ("." in h1)):
+                hostport = f"{h1}:{p1}"
+                username, password = u1, pw1
+            elif is_host_last:
+                u2, pw2 = userinfo2.split(":", 1)
+                hostport = f"{h2}:{p2}"
+                username, password = u2, pw2
+            elif p1.isdigit() and 1 <= int(p1) <= 65535:
+                hostport = f"{h1}:{p1}"
+                username, password = u1, pw1
+            else:
+                raise ValueError(
+                    f"invalid proxy format {raw!r} "
+                    f"(expected http://user:pass@host:port, host:port:user:pass, or user:pass:host:port)"
+                )
         else:
             hostport = rest
 
