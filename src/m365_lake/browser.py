@@ -170,7 +170,12 @@ async def interactive_login(account_id: str, *, proxy_override: str | None = Non
 
     async_playwright = _playwright()
     async with async_playwright() as pw:
-        launch_kwargs: dict[str, Any] = {"headless": False}
+        launch_kwargs: dict[str, Any] = {
+            "headless": False,
+            # --disable-http2 avoids the ERR_HTTP2_PROTOCOL_ERROR some Microsoft
+            # hosts throw against automated Chromium.
+            "args": ["--disable-blink-features=AutomationControlled", "--disable-http2"],
+        }
         if proxy:
             launch_kwargs["proxy"] = proxy
         browser = await pw.chromium.launch(**launch_kwargs)
@@ -182,7 +187,28 @@ async def interactive_login(account_id: str, *, proxy_override: str | None = Non
         if proxy:
             print(f"proxy active: {mask_proxy(proxy)}", flush=True)
         page = await ctx.new_page()
-        await page.goto(login_url)
+        # A navigation failure here (a flaky MS host, an HTTP/2 hiccup, or a
+        # dead/blocking proxy) must NOT tear down the window — the whole point
+        # is to leave it open so the user can sign in. Catch, explain, and keep
+        # the window alive on a blank page with a usable address bar.
+        try:
+            await page.goto(login_url, wait_until="domcontentloaded", timeout=60_000)
+        except Exception as e:
+            first = str(e).splitlines()[0] if str(e) else e.__class__.__name__
+            print(f"\n[!] Could not open {login_url}: {first}", flush=True)
+            if proxy:
+                print(
+                    "    A proxy is active — if this keeps happening the proxy may be down or "
+                    "blocking Microsoft. Test it with:  m365-lake proxy --check",
+                    flush=True,
+                )
+            print(
+                "    The window is still open. Sign in manually, or paste one of the URLs "
+                "below into the address bar.",
+                flush=True,
+            )
+            with contextlib.suppress(Exception):
+                await page.goto("about:blank")
         if atype == "personal":
             tour = (
                 "Sign in with your personal Microsoft account, then open EACH of\n"

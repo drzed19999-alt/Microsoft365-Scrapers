@@ -1,4 +1,4 @@
-﻿<#
+<#
     M365 Lake - one-shot setup for a fresh Windows machine (e.g. an RDP box).
 
     Run it from the project root:

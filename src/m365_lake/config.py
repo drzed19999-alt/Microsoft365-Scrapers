@@ -42,7 +42,11 @@ URLS = {
         "planner":    "https://planner.cloud.microsoft/ui/web",
     },
     "personal": {
-        "login":      "https://account.microsoft.com/",
+        # account.microsoft.com reliably fails under automated Chromium
+        # (net::ERR_HTTP2_PROTOCOL_ERROR / ERR_CONNECTION_RESET), which used to
+        # make the login window flash open and vanish. outlook.live.com/mail
+        # triggers the MSA sign-in and lands on a working surface afterwards.
+        "login":      "https://outlook.live.com/mail/",
         "outlook":    "https://outlook.live.com/mail/",
         "people":     "https://outlook.live.com/people/",
         # ?v=browse forces the file-browser app; without it, onedrive.live.com's
