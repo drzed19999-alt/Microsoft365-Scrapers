@@ -514,48 +514,49 @@ async def _download_row(page, row_key: str, account_id: str) -> dict | None:
         log.debug("row %s vanished before download", row_key)
         return None
 
-    # Clear any prior selection so nothing becomes a multi-item zip.
-    try:
-        await page.keyboard.press("Escape")
-        await page.wait_for_timeout(250)
-    except Exception:
-        pass
+    # Clear any prior selection so nothing becomes a multi-item zip, and clear
+    # the fixed Fluent overlay layer that otherwise swallows every click.
+    await _dismiss_blocking_layers(page)
 
     dl = None
 
-    # Path 1 (preferred): the per-row "More Actions" (⋯) menu → Download. This is
-    # per-item, so it never zips and doesn't depend on toolbar re-render between
-    # files (which is what made the 2nd/3rd toolbar download fail for PDF/PPTX).
+    # Path 1 (preferred): the per-row "More Actions" (⋯) menu → Download. The ⋯
+    # button is already rendered (heroCommands has the 'show' class), so we don't
+    # need to hover. We dispatch the click straight to the element instead of a
+    # real mouse click: OneDrive overlays the grid with a fixed ms-Layer portal
+    # that intercepts pointer events, so a coordinate click lands on the overlay
+    # and nothing happens — dispatch bypasses hit-testing and reaches the button.
     try:
-        await row.hover(timeout=3000)
-        await page.wait_for_timeout(300)
         more = row.locator(MORE_ACTIONS).first
         if await more.count():
-            await more.click(timeout=3000)
-            await page.wait_for_timeout(500)
+            await more.scroll_into_view_if_needed(timeout=3000)
+            await more.dispatch_event("click")
+            await page.wait_for_timeout(600)
             dl = await _click_download_button(page)
             if dl is None:
                 await page.keyboard.press("Escape")  # close menu before fallback
     except Exception as e:
         log.debug("more-actions download failed: %s", e)
 
-    # Path 2: select via checkbox, use the command-bar Download.
+    # Path 2: select via checkbox (dispatch, overlay-proof), command-bar Download.
     if dl is None:
         try:
+            await _dismiss_blocking_layers(page)
             cb = row.locator(SELECTION_CHECKBOX).first
             if await cb.count():
-                await cb.click(timeout=3000, force=True)
+                await cb.dispatch_event("click")
             else:
-                await row.click(timeout=3000)
+                await row.dispatch_event("click")
             await page.wait_for_timeout(700)
             dl = await _click_download_button(page)
         except Exception as e:
             log.debug("toolbar download failed: %s", e)
 
-    # Path 3: right-click context menu.
+    # Path 3: right-click context menu (contextmenu event, overlay-proof).
     if dl is None:
         try:
-            await row.click(button="right", timeout=3000)
+            await _dismiss_blocking_layers(page)
+            await row.dispatch_event("contextmenu")
             await page.wait_for_timeout(800)
             dl = await _click_download_button(page)
         except Exception as e:
@@ -580,24 +581,52 @@ async def _download_row(page, row_key: str, account_id: str) -> dict | None:
 
 
 async def _click_download_button(page):
-    """Poll for a Download command; click it inside an expect_download. Returns a
-    Playwright Download or None."""
+    """Poll for a Download command; dispatch-click it inside an expect_download.
+    Returns a Playwright Download or None.
+
+    The click is dispatched to the element (not a coordinate click) so OneDrive's
+    fixed overlay layer can't intercept it — the same layer that made every
+    earlier download produce nothing."""
     import time as _t
     deadline = _t.monotonic() + 8
     while _t.monotonic() < deadline:
         for sel in COMMAND_DOWNLOAD:
             try:
                 btn = page.locator(sel).first
-                if await btn.count() == 0 or not await btn.is_visible():
+                if await btn.count() == 0:
                     continue
                 async with page.expect_download(timeout=45_000) as dl_info:
-                    await btn.click(timeout=3000)
+                    await btn.dispatch_event("click")
                 return await dl_info.value
             except Exception as e:
                 log.debug("download via %s failed: %s", sel, e)
                 continue
         await page.wait_for_timeout(600)
     return None
+
+
+async def _dismiss_blocking_layers(page) -> None:
+    """Clear transient Fluent popovers/teaching coachmarks that render in a fixed
+    ms-Layer portal and intercept pointer events over the file grid. Escape
+    closes most; we also click obvious dismiss buttons across locales."""
+    with contextlib.suppress(Exception):
+        await page.keyboard.press("Escape")
+        await page.wait_for_timeout(150)
+    for sel in (
+        "button:has-text('Got it')", "button:has-text('Compris')",
+        "button:has-text('Ignorer')",
+        "button:has-text('Fermer')", "button:has-text('Close')",
+        "button:has-text('Dismiss')", "button:has-text('Pas maintenant')",
+        "button[aria-label='Close']", "button[aria-label='Fermer']",
+        ".ms-TeachingBubble button", "[class*='TeachingBubble'] button[aria-label*='lose' i]",
+    ):
+        try:
+            b = page.locator(sel).first
+            if await b.count() and await b.is_visible():
+                await b.dispatch_event("click")
+                await page.wait_for_timeout(150)
+        except Exception:
+            continue
 
 
 def _join(a: str, b: str) -> str:
@@ -631,12 +660,21 @@ async def _dump_download_probe(page, row_key: str, account_id: str) -> None:
     except Exception as e:
         parts.append(f"<!-- row capture failed: {e} -->")
 
-    # Try to open the per-row "more actions" menu with several candidate selectors
-    # and record which one actually opened something.
+    # Dump any fixed overlay layer that intercepts clicks over the grid — the
+    # root cause of failed downloads — so it can be identified if needed.
+    try:
+        for i, lyr in enumerate((await page.locator(
+            "[data-portal-element='true'], .ms-Layer--fixed"
+        ).all())[:3]):
+            html = await lyr.evaluate("e => e.outerHTML")
+            parts.append(f"<!-- ===== OVERLAY LAYER {i} ===== -->\n" + html[:4000])
+    except Exception as e:
+        parts.append(f"<!-- overlay capture failed: {e} -->")
+
+    # Open the per-row "more actions" menu via dispatch (overlay-proof) and record
+    # which selector opened something.
     opened_with = None
     try:
-        await row.hover(timeout=2500)
-        await page.wait_for_timeout(300)
         for sel in (
             "button[data-automationid='moreActionsHeroField']",
             "button[data-automationid='moreCommandsButton']",
@@ -649,7 +687,9 @@ async def _dump_download_probe(page, row_key: str, account_id: str) -> None:
             b = row.locator(sel).first
             if await b.count():
                 try:
-                    await b.click(timeout=2000)
+                    with contextlib.suppress(Exception):
+                        await b.scroll_into_view_if_needed(timeout=2000)
+                    await b.dispatch_event("click")
                     await page.wait_for_timeout(700)
                     if await page.locator("[role='menu'], .ms-ContextualMenu-list").count():
                         opened_with = sel
