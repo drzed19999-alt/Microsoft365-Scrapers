@@ -167,7 +167,11 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
     ui.ok(SOURCE, f"root level: {len(entries)} entries")
 
     dumped_on_fail = False
-    async for entry in _walk_entries(page, entries, path="/", folder_id="root"):
+    async for entry in _walk_tree(
+        page, atype,
+        entries=entries, path="/", folder_id="root",
+        depth=0, visited=set(), caps={"folders": _MAX_FOLDERS},
+    ):
         if budget is not None and budget <= 0:
             break
         if entry["is_folder"]:
@@ -479,23 +483,155 @@ async def _row_is_folder(row, name: str) -> bool:
     return _EXT_RE.search(name) is None
 
 
-async def _walk_entries(page, entries, *, path: str, folder_id: str):
-    """Yield entries at the current level; we don't descend into folders yet.
+_MAX_DEPTH = 8          # how deep to recurse into nested folders
+_MAX_FOLDERS = 300      # safety cap on total folders entered per scrape
 
-    Descent-via-dblclick turned out to be unreliable in personal OneDrive (the
-    UI sometimes swallows the second click and shows a side panel instead).
-    For now we flatten only the top level; folders are emitted so they show up
-    in the viewer as navigable rows, but not recursed into.
+
+async def _walk_tree(page, atype, *, entries, path, folder_id, depth, visited, caps):
+    """Yield every file/folder in the tree, descending into subfolders.
+
+    Files at a level are yielded (and downloaded by the caller) BEFORE any descent,
+    so even if entering a subfolder fails, this level's files are already captured —
+    descent can only add data, never regress. Folders are entered by dispatch
+    dblclick (overlay-proof) and verified by a grid/URL change; we return to the
+    parent via its saved URL (personal OneDrive is URL-addressable, ?id=...).
     """
+    subfolders: list[tuple[str, str]] = []
     for e in entries:
         child_path = _join(path, e["name"])
+        is_folder = e["is_folder"]
         yield {
             "name": e["name"],
-            "path": child_path if not e["is_folder"] else child_path + "/",
+            "path": child_path + "/" if is_folder else child_path,
             "parent": folder_id,
-            "is_folder": e["is_folder"],
+            "is_folder": is_folder,
             "row_key": e["row_key"],
         }
+        if is_folder:
+            subfolders.append((e["name"], child_path + "/"))
+
+    if depth >= _MAX_DEPTH or not subfolders:
+        return
+
+    here = page.url
+    for name, child in subfolders:
+        if caps["folders"] <= 0:
+            break
+        if child in visited:
+            continue
+        visited.add(child)
+        if not await _enter_folder(page, name, atype):
+            log.debug("could not descend into %s", child)
+            with contextlib.suppress(Exception):
+                await _dump_descent_once(page, name)
+            await _return_to(page, here, atype)
+            continue
+        caps["folders"] -= 1
+        ui.info(SOURCE, f"  ↓ entered {child}")
+        sub_entries = await _list_entries(page)
+        async for sub in _walk_tree(
+            page, atype, entries=sub_entries, path=child.rstrip("/"),
+            folder_id=child, depth=depth + 1, visited=visited, caps=caps,
+        ):
+            yield sub
+        await _return_to(page, here, atype)
+
+
+async def _first_row_name(page) -> str | None:
+    try:
+        r = page.locator("div[role='row'][data-automationid^='row-']").first
+        if await r.count():
+            return await _row_name(r)
+    except Exception:
+        pass
+    return None
+
+
+async def _find_row_by_name(page, name: str, *, want_folder: bool):
+    try:
+        rows = page.locator("div[role='row'][data-automationid^='row-']")
+        n = await rows.count()
+        for i in range(n):
+            r = rows.nth(i)
+            try:
+                nm = await _row_name(r)
+            except Exception:
+                continue
+            if nm == name and (not want_folder or await _row_is_folder(r, nm)):
+                return r
+    except Exception:
+        pass
+    return None
+
+
+async def _grid_changed(page, before_url: str, before_first: str | None) -> bool:
+    for _ in range(20):
+        await page.wait_for_timeout(300)
+        if page.url != before_url:
+            return True
+        cur = await _first_row_name(page)
+        if cur and cur != before_first:
+            return True
+    return False
+
+
+async def _enter_folder(page, name: str, atype: str) -> bool:
+    """Open a subfolder by dispatch-dblclick on its name (overlay-proof), with a
+    select+Enter fallback. Returns True once the grid or URL changes."""
+    before_url = page.url
+    before_first = await _first_row_name(page)
+    row = await _find_row_by_name(page, name, want_folder=True)
+    if row is None:
+        return False
+    target = row.locator(NAME_TEXT).first
+    if await target.count() == 0:
+        target = row
+    with contextlib.suppress(Exception):
+        await target.scroll_into_view_if_needed(timeout=2000)
+    with contextlib.suppress(Exception):
+        await target.dispatch_event("dblclick")
+    if await _grid_changed(page, before_url, before_first):
+        with contextlib.suppress(Exception):
+            await _reach_file_list(page, atype=atype)
+        return True
+    # Fallback: select the row and press Enter.
+    with contextlib.suppress(Exception):
+        cb = row.locator(SELECTION_CHECKBOX).first
+        if await cb.count():
+            await cb.dispatch_event("click")
+            await page.keyboard.press("Enter")
+    if await _grid_changed(page, before_url, before_first):
+        with contextlib.suppress(Exception):
+            await _reach_file_list(page, atype=atype)
+        return True
+    return False
+
+
+async def _return_to(page, url: str, atype: str) -> None:
+    try:
+        await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+    except Exception:
+        with contextlib.suppress(Exception):
+            await page.go_back()
+    with contextlib.suppress(Exception):
+        await _reach_file_list(page, atype=atype)
+    await page.wait_for_timeout(500)
+
+
+_descent_dumped = False
+
+
+async def _dump_descent_once(page, name: str) -> None:
+    global _descent_dumped
+    if _descent_dumped:
+        return
+    _descent_dumped = True
+    with contextlib.suppress(Exception):
+        html = await page.content()
+        out = paths().logs / "onedrive-descent-dom.html"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(html, encoding="utf-8", errors="replace")
+        ui.info(SOURCE, f"couldn't open folder {name!r}; saved DOM to pin descent: {out}")
 
 
 async def _download_row(page, row_key: str, account_id: str) -> dict | None:

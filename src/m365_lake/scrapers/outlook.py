@@ -10,19 +10,28 @@ failure clearly rather than silently emitting empty rows.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import logging
 import re
+from pathlib import Path
 
 from m365_lake import log_ui as ui
 from m365_lake.browser import CookiesExpired, goto_or_fail
-from m365_lake.config import surface_url
+from m365_lake.config import paths, surface_url
 
 from .base import ScrapeContext, ScrapeReport
 from .outlook_selectors import (
+    ATTACHMENT_DOWNLOAD,
+    ATTACHMENT_ROW,
     FOLDER_NODE,
     FOLDER_SKIP_NAMES,
+    MESSAGE_BODY,
+    MESSAGE_RECIPIENT_CC,
+    MESSAGE_RECIPIENT_TO,
     MESSAGE_ROW,
+    MESSAGE_SENDER_ADDRESS,
+    MESSAGE_TIMESTAMP,
 )
 
 log = logging.getLogger("m365_lake.scrapers.outlook")
@@ -89,39 +98,40 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
             log.debug("skip folder %r: %s", f["path"], e)
             continue
 
-        rows = await _iterate_rows(page, limit=budget)
-        ui.info(SOURCE, f"  ↳ {len(rows)} messages visible")
-        for row in rows:
-            mid = row["item_id"]
-            if mid in seen:
-                report.items_skipped += 1
-                continue
-
+        count = 0
+        async for msg in _collect_messages(
+            page, seen=seen, limit=budget, account_id=ctx.account_id, report=report
+        ):
+            atts = msg.get("attachments") or []
             await ctx.ingest.post_item({
                 "account_id": ctx.account_id,
                 "display_name": ctx.display_name,
                 "source": SOURCE,
-                "item_id": mid,
+                "item_id": msg["item_id"],
                 "folder_id": f["id"],
                 "item_type": "message",
-                "subject": row.get("subject"),
-                "sender_name": row.get("sender_name"),
-                "sender_address": None,
-                "recipients": [],
-                "received_at": row.get("received_at"),
-                "body_text": row.get("body_text") or "",
+                "subject": msg.get("subject"),
+                "sender_name": msg.get("sender_name"),
+                "sender_address": msg.get("sender_address"),
+                "recipients": msg.get("recipients") or [],
+                "received_at": msg.get("received_at"),
+                "body_text": msg.get("body_text") or "",
                 "raw_meta": {
                     "folder_path": f["path"],
-                    "aria_label": row.get("aria"),
+                    "aria_label": msg.get("aria"),
                 },
-                "attachments": [],
+                "attachments": atts,
             })
             report.items_new += 1
-            seen.add(mid)
+            report.attachments += len(atts)
+            report.bytes_downloaded += sum(a.get("byte_size") or 0 for a in atts)
+            seen.add(msg["item_id"])
+            count += 1
             if budget is not None:
                 budget -= 1
                 if budget <= 0:
                     break
+        ui.info(SOURCE, f"  ↳ {count} new message(s)")
 
     await page.close()
     return report
@@ -299,24 +309,40 @@ _SCROLL_JS = f"""() => {{
 }}"""
 
 
-async def _iterate_rows(page, *, limit: int | None) -> list[dict]:
-    """Collect every message in the open folder.
+def _row_item_id(real_id: str, parsed: dict, aria: str) -> str:
+    """Stable id: the server id when present, else a hash of the unchanging parsed
+    fields (not the whole aria-label, which mutates on read/flag)."""
+    if real_id:
+        return real_id
+    basis = "|".join(filter(None, (parsed["sender"], parsed["subject"], parsed["date"])))
+    return "aria-" + hashlib.sha1((basis or aria).encode("utf-8", errors="replace")).hexdigest()[:20]
 
-    OWA virtualizes the list — only ~6-9 rows exist in the DOM at once and
-    recycle as you scroll — so we harvest rendered rows on each step (deduped
-    by data-convid / data-itemid / aria digest) while scrolling to the bottom.
+
+async def _collect_messages(page, *, seen, limit, account_id, report):
+    """Scroll the virtualized message list; for each newly-rendered row, open it,
+    read its reading-pane body + attachments, and yield a full item payload.
+
+    OWA virtualizes the list (~6-9 rows in the DOM at once), so messages are
+    opened while they are still rendered rather than after a full scroll. Any
+    message that can't be opened or read falls back to the list-row data
+    (subject/sender/date, aria as body) — so this never regresses to worse than
+    the old list-only behavior, and a DOM dump is saved once for pinning.
     """
     has_rows = False
     for sel in MESSAGE_ROW:
-        if await page.locator(sel).count():
-            has_rows = True
-            break
+        try:
+            if await page.locator(sel).count():
+                has_rows = True
+                break
+        except Exception:
+            continue
     if not has_rows:
-        return []
+        return
 
-    collected: dict[str, dict] = {}
+    processed: set[str] = set()
+    yielded = 0
     stable = 0
-    for _ in range(80):
+    for _ in range(120):
         try:
             batch = await page.evaluate(_HARVEST_JS)
         except Exception:
@@ -324,61 +350,263 @@ async def _iterate_rows(page, *, limit: int | None) -> list[dict]:
         new = 0
         for d in batch:
             aria = (d.get("aria") or "").strip()
-            cid = (d.get("id") or "").strip()
-            if not cid and aria:
-                cid = hashlib.sha1(aria.encode("utf-8", errors="replace")).hexdigest()[:20]
-            if not cid or cid in collected:
+            real_id = (d.get("id") or "").strip()
+            parsed = _parse_row_aria(aria, _sender_from_inner(d.get("text") or ""))
+            item_id = _row_item_id(real_id, parsed, aria)
+            if item_id in processed:
                 continue
-            collected[cid] = d
+            processed.add(item_id)
             new += 1
-
-        if limit is not None and len(collected) >= limit:
-            break
-
-        if new == 0:
-            stable += 1
-        else:
-            stable = 0
+            if item_id in seen:
+                report.items_skipped += 1
+                continue
+            msg = await _open_and_read(
+                page, item_id=item_id, real_id=real_id,
+                parsed=parsed, aria=aria, account_id=account_id,
+            )
+            yield msg
+            yielded += 1
+            if limit is not None and yielded >= limit:
+                return
 
         try:
             moved = await page.evaluate(_SCROLL_JS)
         except Exception:
             moved = False
-        await page.wait_for_timeout(500)
+        await page.wait_for_timeout(450)
 
-        # Done once the list stops yielding new rows and stops scrolling.
+        stable = stable + 1 if new == 0 else 0
         if not moved and stable >= 2:
             break
         if stable >= 4:
             break
 
-    rows: list[dict] = []
-    for _key, d in collected.items():
-        aria = (d.get("aria") or "").strip()
-        parsed = _parse_row_aria(aria, _sender_from_inner(d.get("text") or ""))
-        real_id = (d.get("id") or "").strip()
-        if real_id:
-            item_id = real_id
-        else:
-            # No stable server id on this row — derive one from the parsed,
-            # unchanging fields (sender/subject/date) rather than the whole
-            # aria-label, which mutates when a message is read/flagged and would
-            # otherwise re-ingest the same message as new on every scrape.
-            basis = "|".join(filter(None, (parsed["sender"], parsed["subject"], parsed["date"])))
-            item_id = "aria-" + hashlib.sha1(
-                (basis or aria).encode("utf-8", errors="replace")
-            ).hexdigest()[:20]
-        rows.append({
-            "item_id": item_id,
-            "subject": parsed["subject"],
-            "sender_name": parsed["sender"],
-            "received_at": parsed["date"],
-            "body_text": aria,
-            "aria": aria,
-        })
-        if limit is not None and len(rows) >= limit:
+
+async def _open_and_read(page, *, item_id, real_id, parsed, aria, account_id) -> dict:
+    """Open one message and read its body + attachments. Falls back to list-row
+    data on any failure (nothing worse than the old behavior)."""
+    base = {
+        "item_id": item_id,
+        "subject": parsed["subject"],
+        "sender_name": parsed["sender"],
+        "sender_address": None,
+        "recipients": [],
+        "received_at": parsed["date"],
+        "body_text": aria,
+        "aria": aria,
+        "attachments": [],
+    }
+    # Only a row with a stable server id can be reliably re-located to click.
+    if not real_id:
+        return base
+
+    sel = (
+        f'div[role=\'option\'][data-convid="{real_id}"], '
+        f'div[role=\'option\'][data-itemid="{real_id}"]'
+    )
+    try:
+        loc = page.locator(sel).first
+        if await loc.count() == 0:
+            return base
+        await loc.scroll_into_view_if_needed(timeout=2000)
+        await loc.click(timeout=3000)
+        await page.wait_for_timeout(1200)
+    except Exception as e:
+        log.debug("open message %s failed: %s", real_id, e)
+        return base
+
+    body = await _read_body(page, account_id)
+    if body:
+        base["body_text"] = body
+    addr = await _first_text(page, MESSAGE_SENDER_ADDRESS)
+    if addr:
+        base["sender_address"] = _clean_address(addr)
+    ts = await _first_text(page, MESSAGE_TIMESTAMP)
+    if ts:
+        base["received_at"] = ts  # normalized to ISO by the ingest server
+    recips = await _read_recipients(page)
+    if recips:
+        base["recipients"] = recips
+    base["attachments"] = await _list_attachments(page, account_id)
+    return base
+
+
+async def _first_text(page, selectors) -> str:
+    for sel in selectors:
+        try:
+            loc = page.locator(sel).first
+            if await loc.count() == 0:
+                continue
+            t = (await loc.inner_text(timeout=1000)).strip()
+            if t:
+                return t
+        except Exception:
+            continue
+    return ""
+
+
+def _clean_address(s: str) -> str | None:
+    m = re.search(r"[\w.+-]+@[\w.-]+\.\w+", s or "")
+    return m.group(0) if m else ((s or "").strip() or None)
+
+
+def _collapse(t: str) -> str:
+    return re.sub(r"\n{3,}", "\n\n", t).strip()[:200_000]
+
+
+_BODY_FALLBACK_JS = """() => {
+    const main = document.querySelector("div[role='main']") || document.body;
+    let best = "", bestLen = 0;
+    main.querySelectorAll("div,section,article").forEach(el => {
+        const txt = el.innerText || "";
+        if (txt.length > bestLen && txt.length < 500000) { best = txt; bestLen = txt.length; }
+    });
+    return best;
+}"""
+
+
+async def _read_body(page, account_id) -> str:
+    """Reading-pane body text: pinned selectors first, then an iframe body (OWA
+    sometimes renders HTML mail in an iframe), then the largest text block."""
+    for sel in MESSAGE_BODY:
+        try:
+            loc = page.locator(sel).first
+            if await loc.count() == 0:
+                continue
+            t = (await loc.inner_text(timeout=1500)).strip()
+            if t:
+                return _collapse(t)
+        except Exception:
+            continue
+    for fr in page.frames:
+        if fr is page.main_frame:
+            continue
+        try:
+            t = (await fr.locator("body").inner_text(timeout=1000)).strip()
+            if len(t) >= 20:
+                return _collapse(t)
+        except Exception:
+            continue
+    try:
+        t = await page.evaluate(_BODY_FALLBACK_JS)
+        if t and len(t.strip()) >= 20:
+            return _collapse(t.strip())
+    except Exception:
+        pass
+    await _dump_once(page, account_id, "message-body")
+    return ""
+
+
+async def _read_recipients(page) -> list[str]:
+    out: list[str] = []
+    for group in (MESSAGE_RECIPIENT_TO, MESSAGE_RECIPIENT_CC):
+        for sel in group:
+            try:
+                els = await page.locator(sel).all()
+            except Exception:
+                els = []
+            if not els:
+                continue
+            for el in els[:50]:
+                try:
+                    t = (await el.inner_text(timeout=500)).strip()
+                except Exception:
+                    t = ""
+                if t:
+                    out.append(t)
             break
-    return rows
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for r in out:
+        if r not in seen:
+            seen.add(r)
+            uniq.append(r)
+    return uniq[:100]
+
+
+def _attachment_filename(label: str) -> str:
+    s = (label or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"^(attachment|pièce\s+jointe)\s*[:\-]?\s*", "", s, flags=re.I)
+    s = re.split(r",\s*\d", s)[0]  # drop a trailing size like ", 12 KB"
+    return s.strip()[:255]
+
+
+async def _try_attachment_download(page, att):
+    """Download an attachment's bytes only via an explicit Download control that is
+    already present — never by clicking the tile (which opens a preview/new tab)."""
+    for sel in ATTACHMENT_DOWNLOAD:
+        try:
+            btn = page.locator(sel).first
+            if await btn.count() == 0:
+                continue
+            async with page.expect_download(timeout=12_000) as di:
+                await btn.dispatch_event("click")
+            return await di.value
+        except Exception:
+            continue
+    return None
+
+
+async def _list_attachments(page, account_id, *, cap: int = 20) -> list[dict]:
+    """Capture attachment filenames (metadata); download bytes when a plain
+    Download control is exposed. Metadata-only entries still record the file."""
+    rows = []
+    for sel in ATTACHMENT_ROW:
+        try:
+            found = await page.locator(sel).all()
+        except Exception:
+            found = []
+        if found:
+            rows = found
+            break
+    out: list[dict] = []
+    for att in rows[:cap]:
+        try:
+            label = (await att.get_attribute("aria-label") or "").strip()
+        except Exception:
+            label = ""
+        fn = _attachment_filename(label)
+        if not fn:
+            continue
+        payload: dict = {"filename": fn}
+        dl = await _try_attachment_download(page, att)
+        if dl is not None:
+            try:
+                target = paths().downloads(account_id) / (dl.suggested_filename or fn)
+                await dl.save_as(str(target))
+                raw = Path(target).read_bytes()
+                if raw:
+                    payload = {
+                        "filename": dl.suggested_filename or fn,
+                        "byte_size": len(raw),
+                        "data_b64": base64.b64encode(raw).decode("ascii"),
+                    }
+            except Exception as e:
+                log.debug("attachment save failed: %s", e)
+        out.append(payload)
+    return out
+
+
+_dumped_tags: set[str] = set()
+
+
+async def _dump_once(page, account_id, tag) -> None:
+    if tag in _dumped_tags:
+        return
+    _dumped_tags.add(tag)
+    try:
+        html = await page.content()
+    except Exception:
+        return
+    out = paths().logs / f"{account_id}-outlook-{tag}.html"
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(html, encoding="utf-8", errors="replace")
+        ui.info(SOURCE, f"saved a DOM dump to pin the {tag} selectors: {out}")
+    except Exception:
+        pass
 
 
 # Trailing UI phrases Outlook appends to row aria-labels; stripped from content.
