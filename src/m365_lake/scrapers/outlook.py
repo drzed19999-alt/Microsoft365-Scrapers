@@ -353,11 +353,23 @@ async def _iterate_rows(page, *, limit: int | None) -> list[dict]:
             break
 
     rows: list[dict] = []
-    for cid, d in collected.items():
+    for _key, d in collected.items():
         aria = (d.get("aria") or "").strip()
         parsed = _parse_row_aria(aria, _sender_from_inner(d.get("text") or ""))
+        real_id = (d.get("id") or "").strip()
+        if real_id:
+            item_id = real_id
+        else:
+            # No stable server id on this row — derive one from the parsed,
+            # unchanging fields (sender/subject/date) rather than the whole
+            # aria-label, which mutates when a message is read/flagged and would
+            # otherwise re-ingest the same message as new on every scrape.
+            basis = "|".join(filter(None, (parsed["sender"], parsed["subject"], parsed["date"])))
+            item_id = "aria-" + hashlib.sha1(
+                (basis or aria).encode("utf-8", errors="replace")
+            ).hexdigest()[:20]
         rows.append({
-            "item_id": cid,
+            "item_id": item_id,
             "subject": parsed["subject"],
             "sender_name": parsed["sender"],
             "received_at": parsed["date"],

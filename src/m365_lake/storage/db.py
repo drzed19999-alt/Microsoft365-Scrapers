@@ -307,6 +307,27 @@ def list_folders(conn: sqlite3.Connection, account_id: str, source: str) -> list
     return [dict(r) for r in rows]
 
 
+def _fts_query(q: str) -> str:
+    """Turn arbitrary user text into a safe FTS5 MATCH expression.
+
+    Raw input like `foo:bar`, `(x`, or a stray `"` is valid FTS5 *syntax* that
+    would raise and 500 the request. We split on whitespace and wrap each token
+    as a quoted phrase (doubling embedded quotes), which makes every character
+    literal; tokens are implicitly AND-ed. A trailing `*` is preserved as a
+    prefix search.
+    """
+    tokens = q.split()
+    parts: list[str] = []
+    for tok in tokens:
+        prefix = tok.endswith("*") and len(tok) > 1
+        core = tok[:-1] if prefix else tok
+        core = core.replace('"', '""')
+        if not core:
+            continue
+        parts.append(f'"{core}"*' if prefix else f'"{core}"')
+    return " ".join(parts)
+
+
 def list_items(
     conn: sqlite3.Connection,
     account_id: str,
@@ -322,6 +343,8 @@ def list_items(
     if folder_id:
         where += " AND i.folder_id = ?"
         args.append(folder_id)
+    if q:
+        q = _fts_query(q)
     if q:
         sql = f"""
             SELECT i.account_id, i.source, i.item_id, i.folder_id, i.item_type,

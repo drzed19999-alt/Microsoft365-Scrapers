@@ -15,6 +15,7 @@ from pathlib import Path
 from aiohttp import web
 
 from m365_lake.config import INGEST_HOST, INGEST_PORT, paths
+from m365_lake.dates import to_iso
 from m365_lake.storage import blobs, db
 
 log = logging.getLogger("m365_lake.ingest")
@@ -48,6 +49,14 @@ async def ingest_item(request: web.Request) -> web.Response:
     db.upsert_account(conn, account_id, display_name, now)
 
     atts = body.get("attachments") or []
+    # Normalize whatever date string the UI showed into sortable ISO-8601 so the
+    # warehouse's "newest first" ordering is meaningful. Keep the original string
+    # in raw_meta when we had to change (or couldn't parse) it.
+    raw_received = body.get("received_at")
+    received_at = to_iso(raw_received)
+    raw_meta = dict(body.get("raw_meta") or {})
+    if raw_received and received_at != raw_received:
+        raw_meta.setdefault("received_at_raw", raw_received)
     db.upsert_item(
         conn,
         {
@@ -60,11 +69,11 @@ async def ingest_item(request: web.Request) -> web.Response:
             "sender_name": body.get("sender_name"),
             "sender_address": body.get("sender_address"),
             "recipients_json": json.dumps(body.get("recipients") or []),
-            "received_at": body.get("received_at"),
+            "received_at": received_at,
             "body_text": body.get("body_text"),
             "body_html_sha256": body.get("body_html_sha256"),
             "has_attachments": 1 if atts else 0,
-            "raw_meta_json": json.dumps(body.get("raw_meta") or {}),
+            "raw_meta_json": json.dumps(raw_meta),
             "scraped_at": now,
         },
     )
