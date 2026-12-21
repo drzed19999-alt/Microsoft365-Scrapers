@@ -37,6 +37,15 @@ async def _launch_browser(pw, launch_kwargs: dict):
     """Launch the configured browser channel (Microsoft Edge by default — it's
     Chromium-based and preinstalled on Windows, so no separate Chromium download),
     falling back to Playwright's bundled Chromium if that channel isn't installed."""
+    # No explicit proxy means DIRECT — say so to Chromium. Without this it silently
+    # falls back to the Windows system proxy, which on a locked-down box demands
+    # authentication an isolated browser can't provide, so every navigation dies
+    # with ERR_INVALID_AUTH_CREDENTIALS (a 407) even though 'direct' was asked for.
+    if not launch_kwargs.get("proxy"):
+        args = list(launch_kwargs.get("args") or [])
+        if "--no-proxy-server" not in args:
+            args.append("--no-proxy-server")
+        launch_kwargs = {**launch_kwargs, "args": args}
     if BROWSER_CHANNEL:
         try:
             return await pw.chromium.launch(channel=BROWSER_CHANNEL, **launch_kwargs)
