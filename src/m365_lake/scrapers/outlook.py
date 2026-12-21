@@ -127,6 +127,11 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
             report.bytes_downloaded += sum(a.get("byte_size") or 0 for a in atts)
             seen.add(msg["item_id"])
             count += 1
+            # Each message is opened individually to read its body (~2s each), so a
+            # big folder can run for many minutes. Without a heartbeat the run looks
+            # frozen, so report progress as we go rather than only when the folder ends.
+            if count % 10 == 0:
+                ui.info(SOURCE, f"  ↳ {count} messages so far in {f['name']}…")
             if budget is not None:
                 budget -= 1
                 if budget <= 0:
