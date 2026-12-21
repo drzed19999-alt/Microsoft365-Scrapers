@@ -297,6 +297,10 @@ class AttachedSession:
             f"--profile-directory={self.profile}",
             "--no-first-run",
             "--no-default-browser-check",
+            # We force-kill Edge, so it thinks it crashed; suppress the "restore
+            # pages?" bubble and session restore so launch isn't blocked/cluttered.
+            "--hide-crash-restore-bubble",
+            "--disable-features=InfiniteSessionRestore",
         ]
 
         # The profile is single-instance locked, so Edge must be FULLY closed —
@@ -306,24 +310,26 @@ class AttachedSession:
         _terminate_edge()
         _clear_profile_locks(udd)
 
+        # Launch with a hard timeout + one retry: if a respawned background Edge
+        # steals the launch, the first attempt times out instead of hanging
+        # forever, and the retry force-kills it again and relaunches clean.
         try:
             self._context = await self._open_profile(udd, downloads, args)
-        except Exception as e:  # noqa: BLE001 - one retry after a harder kill
-            if _looks_like_profile_lock(str(e)):
-                log.info("profile still locked; force-closing Edge again and retrying")
-                _terminate_edge(timeout_s=15.0)
-                _clear_profile_locks(udd)
-                await asyncio.sleep(1.0)
-                try:
-                    self._context = await self._open_profile(udd, downloads, args)
-                except Exception as e2:  # noqa: BLE001
-                    await self._fail(e2)
-            else:
-                await self._fail(e)
+        except Exception as e:  # noqa: BLE001
+            log.info("Edge launch failed (%s); force-closing Edge and retrying once", type(e).__name__)
+            _terminate_edge(timeout_s=15.0)
+            _clear_profile_locks(udd)
+            await asyncio.sleep(1.5)
+            try:
+                self._context = await self._open_profile(udd, downloads, args)
+            except Exception as e2:  # noqa: BLE001
+                await self._fail(e2)
+        log.info("Edge profile ready; starting scrape ...")
         return self
 
     async def _open_profile(self, udd: Path, downloads: Path, args: list[str]):
         # channel="msedge": the profile is Edge's; bundled Chromium can't open it.
+        # timeout: don't hang forever if a background Edge steals the launch.
         return await self._pw.chromium.launch_persistent_context(
             str(udd),
             channel="msedge",
@@ -333,20 +339,24 @@ class AttachedSession:
             locale=BROWSER_LOCALE,
             no_viewport=True,
             args=args,
+            timeout=75_000,
         )
 
     async def _fail(self, e: Exception) -> None:
         with contextlib.suppress(Exception):
             await self._pw.stop()
         msg = str(e)
-        if _looks_like_profile_lock(msg):
+        low = msg.lower()
+        if _looks_like_profile_lock(msg) or "timeout" in low or "timed out" in low:
             raise CookiesExpired(
-                "Microsoft Edge keeps re-opening in the background, so its profile "
-                "stays locked. Turn OFF Edge's background mode once:\n"
-                "  Edge -> Settings -> System and performance ->\n"
-                "    'Startup boost' = Off, and\n"
+                "Could not open your Edge profile — it stayed locked, or Edge kept "
+                "re-launching itself in the background and stole the launch.\n"
+                "Fix it once, in Edge:\n"
+                "  Settings -> System and performance ->\n"
+                "    'Startup boost' = Off\n"
                 "    'Continue running background extensions and apps ...' = Off\n"
-                "then run the scrape again."
+                "Then fully quit Edge (Task Manager should show no 'Microsoft Edge'),\n"
+                "and run the scrape again."
             ) from e
         raise CookiesExpired(f"could not open your Edge profile: {msg}") from e
 
