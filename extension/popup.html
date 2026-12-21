@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>M365 Lake - Session Bridge</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      font: 13px/1.45 "Segoe UI", system-ui, sans-serif;
+      width: 320px; margin: 0; padding: 14px;
+    }
+    h1 { font-size: 14px; margin: 0 0 2px; }
+    .sub { color: #666; margin: 0 0 12px; font-size: 12px; }
+    label { display: block; font-weight: 600; margin: 10px 0 4px; }
+    input[type=text] {
+      width: 100%; box-sizing: border-box; padding: 6px 8px;
+      border: 1px solid #bbb; border-radius: 4px; font: inherit;
+    }
+    .row { display: flex; gap: 14px; align-items: center; margin-top: 6px; }
+    .row label { font-weight: 400; margin: 0; display: flex; gap: 5px; align-items: center; }
+    button {
+      width: 100%; margin-top: 14px; padding: 9px;
+      font: inherit; font-weight: 600; color: #fff; background: #0f6cbd;
+      border: 0; border-radius: 4px; cursor: pointer;
+    }
+    button:hover:not(:disabled) { background: #0c599b; }
+    button:disabled { background: #9bb8d4; cursor: default; }
+    #status { margin-top: 12px; font-size: 12px; white-space: pre-wrap; }
+    .ok   { color: #0a7d32; }
+    .err  { color: #b3261e; }
+    .muted{ color: #666; }
+    details { margin-top: 10px; font-size: 11px; color: #666; }
+    code { background: rgba(127,127,127,.15); padding: 1px 4px; border-radius: 3px; }
+  </style>
+</head>
+<body>
+  <h1>M365 Lake - Session Bridge</h1>
+  <p class="sub">Sends this browser's Microsoft sign-in to the local scraper.</p>
+
+  <label for="account">Company / account id</label>
+  <input type="text" id="account" placeholder="e.g. biodesix" autocomplete="off" spellcheck="false">
+
+  <div class="row">
+    <label><input type="radio" name="atype" value="work" checked> Work / school</label>
+    <label><input type="radio" name="atype" value="personal"> Personal</label>
+  </div>
+
+  <button id="send">Send session to M365 Lake</button>
+  <div id="status" class="muted">Sign in to Microsoft 365 in this browser first.</div>
+
+  <details>
+    <summary>How this works</summary>
+    Reads the Microsoft cookies already in this browser and posts them to
+    <code>127.0.0.1:8765</code>, where the scraper stores them as its session.
+    Nothing leaves your machine. Re-send whenever the scraper reports expired cookies.
+  </details>
+
+  <script src="popup.js"></script>
+</body>
+</html>

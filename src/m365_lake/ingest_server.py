@@ -14,7 +14,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from m365_lake.config import INGEST_HOST, INGEST_PORT, paths
+from m365_lake.config import INGEST_HOST, INGEST_PORT, paths, save_profile
 from m365_lake.dates import to_iso
 from m365_lake.storage import blobs, db
 
@@ -223,6 +223,104 @@ async def reset(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, "account_id": account_id})
 
 
+# --- session bridge -------------------------------------------------------
+# The Edge extension posts the browser's live Microsoft cookies here; we write
+# them as a Playwright storage_state so the scrapers reuse the user's existing
+# sign-in instead of needing their own. Edge's popup runs on a chrome-extension://
+# origin, so these routes need CORS (the server is loopback-only regardless).
+
+_CORS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Max-Age": "600",
+}
+
+# Chrome/Edge sameSite values -> the three Playwright accepts.
+_SAMESITE = {
+    "no_restriction": "None",
+    "lax": "Lax",
+    "strict": "Strict",
+    "unspecified": "Lax",
+}
+
+
+def _to_playwright_cookies(raw: list) -> list[dict]:
+    """Convert chrome.cookies.getAll() records into Playwright storage_state form."""
+    out: list[dict] = []
+    for c in raw:
+        if not isinstance(c, dict):
+            continue
+        name, domain = c.get("name"), c.get("domain")
+        if not name or not domain:
+            continue
+        secure = bool(c.get("secure"))
+        same = _SAMESITE.get(str(c.get("sameSite", "")).lower(), "Lax")
+        # Playwright (like the browser) rejects SameSite=None without Secure.
+        if same == "None" and not secure:
+            same = "Lax"
+        exp = c.get("expirationDate")
+        try:
+            expires = float(exp) if exp else -1.0  # -1 = session cookie
+        except (TypeError, ValueError):
+            expires = -1.0
+        out.append({
+            "name": name,
+            "value": c.get("value", ""),
+            "domain": domain,
+            "path": c.get("path") or "/",
+            "expires": expires,
+            "httpOnly": bool(c.get("httpOnly")),
+            "secure": secure,
+            "sameSite": same,
+        })
+    return out
+
+
+async def session_import_options(request: web.Request) -> web.Response:
+    return web.Response(status=204, headers=_CORS)
+
+
+async def session_import(request: web.Request) -> web.Response:
+    if r := _loopback_only(request):
+        return r
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "invalid JSON"}, status=400, headers=_CORS)
+
+    account_id = str(body.get("account_id") or "").strip()
+    raw = body.get("cookies")
+    if not account_id or not isinstance(raw, list):
+        return web.json_response(
+            {"error": "account_id and cookies[] are required"}, status=400, headers=_CORS
+        )
+
+    cookies = _to_playwright_cookies(raw)
+    if not cookies:
+        return web.json_response(
+            {"error": "no usable cookies - sign in to Microsoft 365 in this browser first"},
+            status=400, headers=_CORS,
+        )
+
+    state = paths().storage_state(account_id)
+    state.parent.mkdir(parents=True, exist_ok=True)
+    tmp = state.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"cookies": cookies, "origins": []}, indent=2), encoding="utf-8")
+    tmp.replace(state)  # atomic: never leave a half-written session behind
+
+    atype = body.get("account_type")
+    if atype in ("work", "personal"):
+        save_profile(account_id, account_type=atype)
+
+    hosts = sorted({str(c["domain"]).lstrip(".") for c in cookies})
+    log.info("session bridge: imported %d cookies for %s", len(cookies), account_id)
+    return web.json_response(
+        {"ok": True, "account_id": account_id, "cookies": len(cookies), "hosts": hosts},
+        headers=_CORS,
+    )
+
+
 async def serve_viewer(request: web.Request) -> web.Response | web.FileResponse:
     viewer_root = request.app["viewer_root"]
     if not viewer_root or not viewer_root.is_dir():
@@ -262,6 +360,8 @@ def build_app(db_path: Path | None = None, blob_root: Path | None = None, viewer
     app.router.add_get("/blob/{sha}", get_blob)
     app.router.add_post("/compact", compact)
     app.router.add_post("/reset", reset)
+    app.router.add_post("/session/import", session_import)
+    app.router.add_options("/session/import", session_import_options)
 
     app.router.add_get("/", serve_viewer)
     app.router.add_get(r"/{path:.*}", serve_viewer)

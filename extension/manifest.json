@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "M365 Lake - Session Bridge",
+  "version": "1.0.0",
+  "description": "Hands your already-signed-in Microsoft 365 session to the local M365 Lake scraper, so it never needs its own login.",
+  "permissions": ["cookies", "storage"],
+  "host_permissions": [
+    "https://*.microsoft.com/*",
+    "https://*.microsoftonline.com/*",
+    "https://*.office.com/*",
+    "https://*.office365.com/*",
+    "https://*.live.com/*",
+    "https://*.sharepoint.com/*",
+    "https://*.onedrive.com/*",
+    "https://*.cloud.microsoft/*",
+    "https://*.microsoft365.com/*",
+    "https://*.onenote.com/*",
+    "https://*.msauth.net/*",
+    "https://*.msftauth.net/*",
+    "http://127.0.0.1:8765/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "M365 Lake - Session Bridge"
+  }
+}
