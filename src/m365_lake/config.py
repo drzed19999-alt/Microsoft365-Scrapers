@@ -22,6 +22,16 @@ INGEST_URL = f"http://{INGEST_HOST}:{INGEST_PORT}"
 # predictable. Sets navigator.language + the Accept-Language header.
 BROWSER_LOCALE = "en-US"
 
+# Which browser Playwright drives. "msedge" uses the Microsoft Edge that ships
+# preinstalled on every Windows box (Chromium-based) — no separate ~150 MB
+# Chromium download, and Microsoft 365 sites tend to behave best in Microsoft's
+# own browser. "chrome" uses installed Google Chrome; "" / "chromium" uses
+# Playwright's bundled Chromium. Override with M365_LAKE_BROWSER_CHANNEL. The
+# browser layer falls back to bundled Chromium if the chosen channel is missing.
+BROWSER_CHANNEL = os.environ.get("M365_LAKE_BROWSER_CHANNEL", "msedge").strip()
+if BROWSER_CHANNEL.lower() in ("", "chromium", "bundled", "default"):
+    BROWSER_CHANNEL = ""
+
 # Account types: "work" = Entra ID (M365 Business/Enterprise, @company.com),
 # "personal" = consumer Microsoft Account (@outlook.com, @hotmail.com, @live.com).
 # Personal accounts have no SharePoint and no Teams channels; those scrapers

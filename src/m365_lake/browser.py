@@ -18,6 +18,7 @@ from types import TracebackType
 from typing import Any
 
 from m365_lake.config import (
+    BROWSER_CHANNEL,
     BROWSER_LOCALE,
     LOGIN_REDIRECT_HOSTS,
     URLS,
@@ -28,6 +29,21 @@ from m365_lake.config import (
 )
 
 log = logging.getLogger("m365_lake.browser")
+
+
+async def _launch_browser(pw, launch_kwargs: dict):
+    """Launch the configured browser channel (Microsoft Edge by default — it's
+    Chromium-based and preinstalled on Windows, so no separate Chromium download),
+    falling back to Playwright's bundled Chromium if that channel isn't installed."""
+    if BROWSER_CHANNEL:
+        try:
+            return await pw.chromium.launch(channel=BROWSER_CHANNEL, **launch_kwargs)
+        except Exception as e:
+            log.info(
+                "browser channel %r unavailable (%s); using bundled Chromium",
+                BROWSER_CHANNEL, str(e).splitlines()[0] if str(e) else e.__class__.__name__,
+            )
+    return await pw.chromium.launch(**launch_kwargs)
 
 
 class PlaywrightMissing(RuntimeError):
@@ -121,7 +137,7 @@ class BrowserSession:
         }
         if self.proxy:
             launch_kwargs["proxy"] = self.proxy
-        self._browser = await self._pw.chromium.launch(**launch_kwargs)
+        self._browser = await _launch_browser(self._pw, launch_kwargs)
         ver = getattr(self._browser, "version", "") or "131.0.0.0"
         ua = (
             f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -277,7 +293,7 @@ async def interactive_login(account_id: str, *, proxy_override: str | None = Non
         }
         if proxy:
             launch_kwargs["proxy"] = proxy
-        browser = await pw.chromium.launch(**launch_kwargs)
+        browser = await _launch_browser(pw, launch_kwargs)
         ctx = await browser.new_context(
             storage_state=str(state_path) if state_path.is_file() else None,
             viewport={"width": 1280, "height": 900},
@@ -492,7 +508,7 @@ async def check_proxy_exit_ip(proxy: dict[str, str] | None, *, timeout_ms: int =
         launch_kwargs: dict[str, Any] = {"headless": True}
         if proxy:
             launch_kwargs["proxy"] = proxy
-        browser = await pw.chromium.launch(**launch_kwargs)
+        browser = await _launch_browser(pw, launch_kwargs)
         try:
             ctx = await browser.new_context()
             page = await ctx.new_page()

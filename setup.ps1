@@ -76,8 +76,16 @@ Write-Step "Upgrading pip"
 Write-Step "Installing m365-lake (editable)"
 if ($Dev) { & $vpy -m pip install -e ".[dev]" } else { & $vpy -m pip install -e "." }
 
-Write-Step "Installing the Chromium browser for Playwright"
-& $vpy -m playwright install chromium
+Write-Step "Browser: Microsoft Edge (preinstalled) is used by default"
+Write-Host "    installing bundled Chromium as a fallback (non-fatal if it fails)" -ForegroundColor Gray
+try {
+    & $vpy -m playwright install chromium
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "    Chromium fallback download didn't complete - Edge will still be used." -ForegroundColor Yellow
+    }
+} catch {
+    Write-Host "    Chromium fallback download skipped ($_) - Edge will still be used." -ForegroundColor Yellow
+}
 
 # --- 4. optional M365 browser proxy (saved after downloads so 0 proxy GB used) ---
 if ($Proxy) {
