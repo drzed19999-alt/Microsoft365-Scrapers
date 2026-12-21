@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import re
 import shutil
 import socket
@@ -24,6 +25,21 @@ import urllib.error
 import urllib.request
 import webbrowser
 from typing import Iterable
+
+# Our ingest server lives on 127.0.0.1. A corporate/residential proxy configured
+# in the environment (HTTP_PROXY/HTTPS_PROXY) must NEVER be used to reach it, or
+# the readiness ping and viewer calls get tunneled to the proxy and time out
+# ("ingest server failed to start within 15s") even though the server is up.
+# Force urllib to go direct, and keep localhost on NO_PROXY for any other client.
+_no_proxy = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+for _h in ("127.0.0.1", "localhost", "::1"):
+    if _h not in _no_proxy:
+        _no_proxy = (_no_proxy + "," + _h).lstrip(",")
+os.environ["NO_PROXY"] = _no_proxy
+os.environ["no_proxy"] = _no_proxy
+urllib.request.install_opener(
+    urllib.request.build_opener(urllib.request.ProxyHandler({}))
+)
 
 from m365_lake import log_ui as ui
 from m365_lake.browser import (
