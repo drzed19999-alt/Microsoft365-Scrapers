@@ -14,6 +14,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import subprocess
 from pathlib import Path
 from types import TracebackType
 from typing import Any
@@ -192,6 +193,49 @@ def _edge_user_data_dir() -> Path | None:
     return p if p.is_dir() else None
 
 
+def _edge_running() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        r = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq msedge.exe", "/NH"],
+            capture_output=True, text=True, timeout=10,
+        )
+        return "msedge.exe" in (r.stdout or "")
+    except Exception:
+        return False
+
+
+def _terminate_edge(timeout_s: float = 12.0) -> bool:
+    """Force-close EVERY Microsoft Edge process so the profile's single-instance
+    lock is released. On Windows the lock is held by the running process (not a
+    file), and Edge's startup-boost / background-apps can respawn it after a normal
+    close, so we loop: kill the tree, wait, re-check, until none remain or we run
+    out of time. Returns True when Edge is fully gone."""
+    if os.name != "nt":
+        return True
+    import time as _t
+
+    deadline = _t.monotonic() + timeout_s
+    while _t.monotonic() < deadline:
+        if not _edge_running():
+            return True
+        with contextlib.suppress(Exception):
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/IM", "msedge.exe"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+            )
+        _t.sleep(1.0)
+    return not _edge_running()
+
+
+def _clear_profile_locks(user_data_dir: Path) -> None:
+    """Remove stale single-instance lock artifacts left by a force-killed Edge."""
+    for name in ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile"):
+        with contextlib.suppress(Exception):
+            (user_data_dir / name).unlink()
+
+
 def _looks_like_profile_lock(msg: str) -> bool:
     m = msg.lower()
     return any(
@@ -237,14 +281,15 @@ class AttachedSession:
 
     async def __aenter__(self) -> "AttachedSession":
         self._pw = await _playwright()().start()
-        udd = self._user_data_dir or _edge_user_data_dir()
-        if not udd:
+        raw = self._user_data_dir or _edge_user_data_dir()
+        if not raw:
             with contextlib.suppress(Exception):
                 await self._pw.stop()
             raise CookiesExpired(
                 "could not find your Microsoft Edge profile (User Data). Set "
                 "LOCALAPPDATA, or pass --edge-user-data-dir."
             )
+        udd = Path(raw)
         downloads = paths().downloads(self.account_id)
         downloads.mkdir(parents=True, exist_ok=True)
         args = [
@@ -253,32 +298,57 @@ class AttachedSession:
             "--no-first-run",
             "--no-default-browser-check",
         ]
+
+        # The profile is single-instance locked, so Edge must be FULLY closed —
+        # including any background / startup-boost process that respawns after a
+        # normal close. Do it ourselves, reliably, then clear stale lock files.
+        log.info("closing Microsoft Edge so its profile can be used ...")
+        _terminate_edge()
+        _clear_profile_locks(udd)
+
         try:
-            # Launch Edge on the real profile. channel="msedge" because the profile
-            # is Edge's; bundled Chromium can't open it. No debug port involved.
-            self._context = await self._pw.chromium.launch_persistent_context(
-                str(udd),
-                channel="msedge",
-                headless=False,
-                accept_downloads=True,
-                downloads_path=str(downloads),
-                locale=BROWSER_LOCALE,
-                no_viewport=True,
-                args=args,
-            )
-        except Exception as e:  # noqa: BLE001
-            with contextlib.suppress(Exception):
-                await self._pw.stop()
-            msg = str(e)
-            if _looks_like_profile_lock(msg):
-                raise CookiesExpired(
-                    "Microsoft Edge is still running, so its profile is locked.\n"
-                    "Close ALL Edge windows first (PowerShell):\n"
-                    "    Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force\n"
-                    "then run the scrape again."
-                ) from e
-            raise CookiesExpired(f"could not open your Edge profile: {msg}") from e
+            self._context = await self._open_profile(udd, downloads, args)
+        except Exception as e:  # noqa: BLE001 - one retry after a harder kill
+            if _looks_like_profile_lock(str(e)):
+                log.info("profile still locked; force-closing Edge again and retrying")
+                _terminate_edge(timeout_s=15.0)
+                _clear_profile_locks(udd)
+                await asyncio.sleep(1.0)
+                try:
+                    self._context = await self._open_profile(udd, downloads, args)
+                except Exception as e2:  # noqa: BLE001
+                    await self._fail(e2)
+            else:
+                await self._fail(e)
         return self
+
+    async def _open_profile(self, udd: Path, downloads: Path, args: list[str]):
+        # channel="msedge": the profile is Edge's; bundled Chromium can't open it.
+        return await self._pw.chromium.launch_persistent_context(
+            str(udd),
+            channel="msedge",
+            headless=False,
+            accept_downloads=True,
+            downloads_path=str(downloads),
+            locale=BROWSER_LOCALE,
+            no_viewport=True,
+            args=args,
+        )
+
+    async def _fail(self, e: Exception) -> None:
+        with contextlib.suppress(Exception):
+            await self._pw.stop()
+        msg = str(e)
+        if _looks_like_profile_lock(msg):
+            raise CookiesExpired(
+                "Microsoft Edge keeps re-opening in the background, so its profile "
+                "stays locked. Turn OFF Edge's background mode once:\n"
+                "  Edge -> Settings -> System and performance ->\n"
+                "    'Startup boost' = Off, and\n"
+                "    'Continue running background extensions and apps ...' = Off\n"
+                "then run the scrape again."
+            ) from e
+        raise CookiesExpired(f"could not open your Edge profile: {msg}") from e
 
     @property
     def context(self):
