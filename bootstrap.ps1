@@ -45,7 +45,9 @@ function Get-Url($url, $outFile) {
     # violation, follows redirects (-L), and retries transient failures.
     $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
     if ($curl) {
-        & $curl.Source -fL --retry 3 --connect-timeout 30 -o $outFile $url
+        # --ssl-no-revoke: locked-down networks often block the cert revocation
+        # server, which otherwise fails the TLS handshake (CRYPT_E_REVOCATION_OFFLINE).
+        & $curl.Source --ssl-no-revoke -fL --retry 3 --connect-timeout 30 -o $outFile $url
         if ($LASTEXITCODE -eq 0 -and (Test-Path $outFile)) { return }
         Write-Host "    curl download failed (exit $LASTEXITCODE); trying PowerShell..." -ForegroundColor Yellow
     }

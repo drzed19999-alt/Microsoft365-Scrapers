@@ -32,7 +32,9 @@ function Get-Url($url, $outFile) {
     # violation, follows redirects (-L), and retries transient failures.
     $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
     if ($curl) {
-        & $curl.Source -fL --retry 3 --connect-timeout 30 -o $outFile $url
+        # --ssl-no-revoke: locked-down networks often block the cert revocation
+        # server, which otherwise fails the TLS handshake (CRYPT_E_REVOCATION_OFFLINE).
+        & $curl.Source --ssl-no-revoke -fL --retry 3 --connect-timeout 30 -o $outFile $url
         if ($LASTEXITCODE -eq 0 -and (Test-Path $outFile)) { return }
         Write-Host "    curl download failed (exit $LASTEXITCODE); trying PowerShell..." -ForegroundColor Yellow
     }
@@ -67,11 +69,22 @@ if ($haveGit) {
 # already live; this is a fast no-op when nothing changed.
 $vpy = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
 if (Test-Path $vpy) {
-    Write-Step 'Syncing dependencies'
-    & $vpy -m pip install -e . --quiet
-    # Microsoft Edge (preinstalled) is the default browser now, so refreshing the
-    # bundled Chromium is only a fallback - never let it fail the update.
-    try { & $vpy -m playwright install chromium | Out-Null } catch { }
+    # The editable install means the source we just copied is ALREADY live; this
+    # pip step only matters when dependencies changed. On a proxy-walled box PyPI
+    # may be unreachable (407), so never let it fail or noisy-up the update.
+    Write-Step 'Refreshing dependencies (optional - code is already live)'
+    $prevEAP = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'   # pip stderr must not terminate the script
+    & $vpy -m pip install -e . --quiet 2>&1 | Out-Null
+    $pipCode = $LASTEXITCODE
+    # Microsoft Edge (preinstalled) is the default browser now, so a Chromium
+    # refresh is only a fallback - also best-effort.
+    & $vpy -m playwright install chromium 2>&1 | Out-Null
+    $ErrorActionPreference = $prevEAP
+    $global:LASTEXITCODE = 0
+    if ($pipCode -ne 0) {
+        Write-Host '    dependency sync skipped (PyPI unreachable); code is still updated.' -ForegroundColor Yellow
+    }
 } else {
     Write-Step 'No .venv found - running full setup'
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'setup.ps1')
