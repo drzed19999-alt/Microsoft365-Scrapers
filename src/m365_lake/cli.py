@@ -176,11 +176,12 @@ async def _run_sources(
     headless: bool,
     proxy_override: str | None = None,
     attach: bool = False,
-    attach_port: int = 9222,
+    edge_profile: str = "Default",
+    edge_user_data_dir: str | None = None,
 ) -> list[ScrapeReport]:
     reports: list[ScrapeReport] = []
     session = (
-        AttachedSession(account_id, port=attach_port)
+        AttachedSession(account_id, profile=edge_profile, user_data_dir=edge_user_data_dir)
         if attach
         else BrowserSession(account_id, headless=headless, proxy_override=proxy_override)
     )
@@ -258,8 +259,10 @@ def cmd_scrape(args: argparse.Namespace) -> int:
         run_kwargs["proxy_override"] = proxy_override
     if args.attach:
         run_kwargs["attach"] = True
-        run_kwargs["attach_port"] = args.attach_port
-        ui.info("attach", f"using an already-signed-in Edge on port {args.attach_port}")
+        run_kwargs["edge_profile"] = args.edge_profile
+        if getattr(args, "edge_user_data_dir", None):
+            run_kwargs["edge_user_data_dir"] = args.edge_user_data_dir
+        ui.info("attach", "launching your signed-in Microsoft Edge profile (close Edge first)")
     reports = asyncio.run(
         _run_sources(account_id, display, sources, args.max_items, args.full, **run_kwargs)
     )
@@ -740,10 +743,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--proxy", default=None,
                     help="override proxy for this run (or 'direct' to bypass)")
     sp.add_argument("--attach", action="store_true",
-                    help="attach to an already-signed-in Microsoft Edge over its debug port "
-                         "instead of a saved login (close Edge first; the tool restarts it)")
-    sp.add_argument("--attach-port", type=int, default=9222,
-                    help="Edge remote-debugging port to attach to (default 9222)")
+                    help="reuse your signed-in Microsoft Edge profile instead of a saved login "
+                         "(close Edge first; the tool launches your profile and scrapes)")
+    sp.add_argument("--edge-profile", default="Default",
+                    help="Edge profile directory to use with --attach (default 'Default')")
+    sp.add_argument("--edge-user-data-dir", default=None,
+                    help="override the Edge 'User Data' folder for --attach")
     grp = sp.add_mutually_exclusive_group()
     grp.add_argument("--work", action="store_true",
                      help="treat this company as a work/school account for this run")
