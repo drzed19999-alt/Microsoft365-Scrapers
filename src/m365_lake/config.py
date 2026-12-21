@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote
@@ -187,6 +188,83 @@ def account_type(account_id: str) -> str:
 def surface_url(account_id: str, surface: str) -> str | None:
     """Return the correct landing URL for one surface for this account type."""
     return URLS[account_type(account_id)].get(surface)
+
+
+# "contoso.sharepoint.com" / "contoso-my.sharepoint.com", with or without the
+# leading dot cookies usually carry. Tenant is non-greedy so "-my" wins the
+# split rather than being swallowed into the tenant name.
+_SP_HOST_RE = re.compile(
+    r"^\.?(?P<tenant>[a-z0-9][a-z0-9-]*?)(?P<my>-my)?\.sharepoint\.com$", re.I
+)
+
+
+def tenant_hosts(account_id: str) -> dict[str, str]:
+    """Discover this tenant's SharePoint / OneDrive hosts from the saved session.
+
+    Signing in (or importing cookies through the Edge session-bridge extension)
+    leaves cookies on the tenant's own hosts, e.g. contoso.sharepoint.com and
+    contoso-my.sharepoint.com. Reading the tenant name off those cookies beats
+    hardcoding it, and beats the office.com/launch/* redirector: Microsoft has
+    repointed those at *.cloud.microsoft, where /launch/onedrive can fail
+    sign-in outright and /launch/sharepoint lands on Copilot instead.
+
+    Returns {"sharepoint": host, "onedrive": host}; empty if nothing is known.
+    """
+    out: dict[str, str] = {}
+    p = paths().storage_state(account_id)
+    if not p.is_file():
+        return out
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return out
+
+    tenant: str | None = None
+    for c in data.get("cookies") or []:
+        m = _SP_HOST_RE.match(str(c.get("domain") or "").strip().lower())
+        if not m:
+            continue
+        name = m.group("tenant")
+        if m.group("my"):
+            out.setdefault("onedrive", f"{name}-my.sharepoint.com")
+        else:
+            out.setdefault("sharepoint", f"{name}.sharepoint.com")
+        tenant = tenant or name
+
+    # One host implies the other: they share a tenant prefix.
+    if tenant:
+        out.setdefault("sharepoint", f"{tenant}.sharepoint.com")
+        out.setdefault("onedrive", f"{tenant}-my.sharepoint.com")
+    return out
+
+
+def surface_urls(account_id: str, surface: str) -> list[str]:
+    """Candidate landing URLs for one surface, best first.
+
+    Work OneDrive/SharePoint go tenant-direct when the session reveals the
+    tenant hosts; the static office.com/launch/* URL is kept as a last resort
+    so nothing regresses on a tenant where the redirector still works.
+    """
+    static = surface_url(account_id, surface)
+    if account_type(account_id) != "work" or surface not in ("onedrive", "sharepoint"):
+        return [static] if static else []
+
+    hosts = tenant_hosts(account_id)
+    out: list[str] = []
+    host = hosts.get(surface)
+    if host and surface == "onedrive":
+        # MySiteRedirect resolves to the signed-in user's own document library
+        # without needing to know their /personal/<user>_<tenant>_com slug.
+        out.append(f"https://{host}/_layouts/15/MySite.aspx?MySiteRedirect=AllDocuments")
+        out.append(f"https://{host}/")
+    elif host and surface == "sharepoint":
+        # The SharePoint start page lists followed/frequent sites; the root site
+        # is the fallback when the start page is unavailable.
+        out.append(f"https://{host}/_layouts/15/sharepoint.aspx")
+        out.append(f"https://{host}/")
+    if static:
+        out.append(static)
+    return out
 
 
 PROXY_BYPASS = "127.0.0.1,localhost,::1"

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from m365_lake import log_ui as ui
 from m365_lake.browser import CookiesExpired, goto_or_fail, scroll_until_stable
-from m365_lake.config import paths, surface_url
+from m365_lake.config import paths, surface_urls
 
 from .base import ScrapeContext, ScrapeReport
 
@@ -61,26 +61,36 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
     seen = await ctx.ingest.seen_ids(ctx.account_id, SOURCE) if not ctx.full else set()
     budget = ctx.max_items
 
-    url = surface_url(ctx.account_id, "sharepoint")
-    if not url:
+    urls = surface_urls(ctx.account_id, "sharepoint")
+    if not urls:
         ui.warn(SOURCE, "sharepoint is not available for personal Microsoft accounts")
         report.errors.append("sharepoint is not available for personal Microsoft accounts")
         return report
 
-    ui.step(SOURCE, f"navigating to {url}")
     page = await ctx.browser.new_page()
-    try:
-        await goto_or_fail(page, url)
-    except CookiesExpired as e:
-        ui.err(SOURCE, "cookies expired — re-run `m365-lake login`")
-        report.errors.append(f"cookies_expired: {e}")
-        await page.close()
-        return report
+    sites: list[dict] = []
+    for i, url in enumerate(urls, 1):
+        suffix = f"  (candidate {i}/{len(urls)})" if len(urls) > 1 else ""
+        ui.step(SOURCE, f"navigating to {url}{suffix}")
+        try:
+            await goto_or_fail(page, url)
+        except CookiesExpired as e:
+            ui.err(SOURCE, "cookies expired — re-send the session bridge, or `m365-lake login`")
+            report.errors.append(f"cookies_expired: {e}")
+            await page.close()
+            return report
+        except Exception as e:
+            ui.warn(SOURCE, f"  ↳ nav failed: {e}")
+            continue
 
-    ui.info(SOURCE, "waiting for landing page…")
-    await page.wait_for_timeout(5000)
+        ui.info(SOURCE, "waiting for landing page…")
+        await page.wait_for_timeout(5000)
 
-    sites = await _discover_sites(page)
+        sites = await _discover_sites(page)
+        if sites:
+            break
+        ui.warn(SOURCE, f"  ↳ no sites discovered on {page.url}")
+
     ui.ok(SOURCE, f"discovered {len(sites)} sites")
     for s in sites:
         await ctx.ingest.post_folder({

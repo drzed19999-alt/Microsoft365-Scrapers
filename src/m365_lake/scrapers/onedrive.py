@@ -16,7 +16,7 @@ from pathlib import Path
 
 from m365_lake import log_ui as ui
 from m365_lake.browser import CookiesExpired, goto_or_fail, scroll_until_stable
-from m365_lake.config import account_type, paths, surface_url
+from m365_lake.config import account_type, paths, surface_urls
 
 from .base import ScrapeContext, ScrapeReport
 
@@ -103,11 +103,12 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
     seen = await ctx.ingest.seen_ids(ctx.account_id, SOURCE) if not ctx.full else set()
     budget = ctx.max_items
 
-    url = surface_url(ctx.account_id, "onedrive")
-    if not url:
+    urls = surface_urls(ctx.account_id, "onedrive")
+    if not urls:
         ui.err(SOURCE, "no landing url for this account type")
         report.errors.append("onedrive not available for this account type")
         return report
+    url = urls[0]
 
     ui.step(SOURCE, f"navigating to {url}")
     page = await ctx.browser.new_page()
@@ -140,7 +141,7 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
 
     ui.info(SOURCE, f"on {page.url}")
     ui.info(SOURCE, "reaching the file list…")
-    ready = await _reach_file_list(page, atype=atype)
+    ready = await _reach_file_list(page, atype=atype, plans=tuple(urls[1:]))
     if not ready:
         ui.warn(SOURCE, "file list never rendered; current page: " + page.url)
 
@@ -324,7 +325,7 @@ async def _click_my_files(page) -> bool:
     return False
 
 
-async def _reach_file_list(page, *, atype: str = "work") -> bool:
+async def _reach_file_list(page, *, atype: str = "work", plans: tuple[str, ...] = ()) -> bool:
     """Get to the rendered 'My files' grid for either work or personal OneDrive.
 
     For personal accounts, ?v=browse sometimes opens the Home dashboard, so we
@@ -333,15 +334,20 @@ async def _reach_file_list(page, *, atype: str = "work") -> bool:
     instead we wait for the office.com launcher redirect to settle onto
     onedrive.aspx, click 'My files', and fall back to `?view=0` on the tenant
     onedrive.aspx host if it landed on the Home view (`?view=1`).
+
+    `plans` are extra work-account URLs to try in order if that fails — the
+    tenant-direct hosts from config.surface_urls(). They matter because
+    office.com/launch/onedrive now redirects to onedrive.cloud.microsoft,
+    which can answer with "sign-in isn't working right now".
     """
     if atype == "personal":
-        plans: tuple[str | None, ...] = (
+        personal_plans: tuple[str | None, ...] = (
             None,
             "https://onedrive.live.com/?id=root",
             "https://onedrive.live.com/?v=browse",
             "https://onedrive.live.com/?id=root&qt=allmyfiles",
         )
-        for url in plans:
+        for url in personal_plans:
             if url is not None:
                 ui.info(SOURCE, f"  · file list not up yet; navigating {url}")
                 try:
@@ -365,20 +371,47 @@ async def _reach_file_list(page, *, atype: str = "work") -> bool:
     if await _wait_for_list(page, timeout_ms=25_000):
         return True
 
-    # If on <tenant>-my.sharepoint.com/.../onedrive.aspx (e.g. Home view), force view=0 ("My files").
-    m = re.match(r"(https?://[^/?#]+/personal/[^/?#]+/_layouts/15/onedrive\.aspx)", page.url, re.I)
-    if m:
-        my_files_url = f"{m.group(1)}?view=0"
-        ui.info(SOURCE, f"  · forcing OneDrive for Business 'My files' view: {my_files_url}")
+    if await _force_my_files_view(page):
+        return True
+
+    # Tenant-direct fallbacks: the office.com launcher is no longer reliable, so
+    # try the tenant's own -my.sharepoint.com host before giving up.
+    for url in plans:
+        ui.info(SOURCE, f"  · file list not up yet; navigating {url}")
         try:
-            await page.goto(my_files_url, wait_until="domcontentloaded", timeout=30_000)
+            await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
             await page.wait_for_timeout(2500)
         except Exception as e:
             ui.warn(SOURCE, f"  ↳ nav failed: {e}")
-            return False
+            continue
+        await _click_my_files(page)
         if await _wait_for_list(page, timeout_ms=20_000):
             return True
+        if await _force_my_files_view(page):
+            return True
     return False
+
+
+async def _force_my_files_view(page) -> bool:
+    """On <tenant>-my.sharepoint.com/.../onedrive.aspx, force `?view=0` ("My files").
+
+    MySiteRedirect and the launcher both tend to land on the Home view
+    (`?view=1`), which renders tiles rather than the file grid.
+    """
+    m = re.match(
+        r"(https?://[^/?#]+/personal/[^/?#]+/_layouts/15/onedrive\.aspx)", page.url, re.I
+    )
+    if not m:
+        return False
+    my_files_url = f"{m.group(1)}?view=0"
+    ui.info(SOURCE, f"  · forcing OneDrive for Business 'My files' view: {my_files_url}")
+    try:
+        await page.goto(my_files_url, wait_until="domcontentloaded", timeout=30_000)
+        await page.wait_for_timeout(2500)
+    except Exception as e:
+        ui.warn(SOURCE, f"  ↳ nav failed: {e}")
+        return False
+    return await _wait_for_list(page, timeout_ms=20_000)
 
 
 # A trailing ".<ext>" of 1-5 chars means it's a file. Folders never have one.
