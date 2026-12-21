@@ -127,11 +127,6 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
             report.bytes_downloaded += sum(a.get("byte_size") or 0 for a in atts)
             seen.add(msg["item_id"])
             count += 1
-            # Each message is opened individually to read its body (~2s each), so a
-            # big folder can run for many minutes. Without a heartbeat the run looks
-            # frozen, so report progress as we go rather than only when the folder ends.
-            if count % 10 == 0:
-                ui.info(SOURCE, f"  ↳ {count} messages so far in {f['name']}…")
             if budget is not None:
                 budget -= 1
                 if budget <= 0:
@@ -206,8 +201,9 @@ async def _list_folders(page) -> list[dict]:
                     raw = vis or dfn
                 except Exception:
                     continue
-                # Strip trailing unread count if glued onto the first line.
-                name = re.sub(r"\s+\d+$", "", raw).strip()
+                # Strip trailing unread count if glued onto the first line
+                # ("Inbox 280"), plus any "- N" / ", N" leftovers ("Inbox - 2").
+                name = _strip_trailing_counts(re.sub(r"\s+\d+$", "", raw).strip())
                 if not name or name.isdigit():
                     continue
                 if name.lower() in FOLDER_SKIP_NAMES or (dfn and dfn.lower() in FOLDER_SKIP_NAMES) or "@" in name:
@@ -229,13 +225,30 @@ async def _list_folders(page) -> list[dict]:
     return items
 
 
+def _strip_trailing_counts(name: str) -> str:
+    """Drop counts left glued to a folder label: "Inbox - 2" / "Inbox, 2" → "Inbox".
+
+    Some OWA builds title a folder "Inbox - 2 - 280 items" (unread, then total).
+    _FOLDER_TITLE_RE stops at the LAST count, so "- 2" survives into the name —
+    and since the name becomes the folder id, the id would change every time the
+    unread count does, filing the same folder again under a new id each run.
+    """
+    # A dash must be space-separated to count as a separator, so a folder really
+    # named "Archive-2" or "Project-1" keeps its suffix.
+    prev = None
+    while prev != name:
+        prev = name
+        name = re.sub(r"(?:\s+-|\s*,)\s*\d+\s*$", "", name).strip()
+    return name
+
+
 def _folder_name(raw: str) -> str:
     """"Inbox - 1 item (0 unread)" → "Inbox"; plain labels pass through."""
     if not raw:
         return ""
     m = _FOLDER_TITLE_RE.match(raw)
     if m:
-        return m.group("name").strip()
+        return _strip_trailing_counts(m.group("name").strip())
     # No "- N items" suffix: it's a header/account/shortcut, not a mail folder.
     return ""
 
@@ -362,6 +375,11 @@ async def _collect_messages(page, *, seen, limit, account_id, report):
                 continue
             processed.add(item_id)
             new += 1
+            # Heartbeat on rows SCANNED, not rows captured: a re-run skips
+            # everything already stored, and counting only new items would print
+            # nothing for minutes and look hung.
+            if len(processed) % 25 == 0:
+                ui.info(SOURCE, f"  ↳ scanned {len(processed)} messages…")
             if item_id in seen:
                 report.items_skipped += 1
                 continue
