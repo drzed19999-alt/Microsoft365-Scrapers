@@ -27,7 +27,9 @@ from typing import Iterable
 
 from m365_lake import log_ui as ui
 from m365_lake.browser import (
+    AttachedSession,
     BrowserSession,
+    CookiesExpired,
     PlaywrightMissing,
     check_proxy_exit_ip,
     interactive_login,
@@ -157,14 +159,17 @@ async def _run_sources(
     full: bool,
     headless: bool,
     proxy_override: str | None = None,
+    attach: bool = False,
+    attach_port: int = 9222,
 ) -> list[ScrapeReport]:
     reports: list[ScrapeReport] = []
+    session = (
+        AttachedSession(account_id, port=attach_port)
+        if attach
+        else BrowserSession(account_id, headless=headless, proxy_override=proxy_override)
+    )
     try:
-        async with BrowserSession(
-            account_id,
-            headless=headless,
-            proxy_override=proxy_override,
-        ) as browser, IngestClient(INGEST_URL) as ic:
+        async with session as browser, IngestClient(INGEST_URL) as ic:
             ctx = ScrapeContext(
                 account_id=account_id,
                 display_name=display,
@@ -185,6 +190,9 @@ async def _run_sources(
                     reports.append(ScrapeReport(source=src, errors=[repr(e)]))
     except PlaywrightMissing as e:
         reports.append(ScrapeReport(source="browser", errors=[str(e)]))
+    except CookiesExpired as e:
+        # --attach couldn't connect to a logged-in Edge; surface the hint, no traceback.
+        reports.append(ScrapeReport(source="browser", errors=[str(e)]))
     return reports
 
 
@@ -192,7 +200,13 @@ def cmd_scrape(args: argparse.Namespace) -> int:
     account_id = _slug(args.company)
     display = _load_display_name(account_id)
 
-    if not paths().storage_state(account_id).is_file():
+    # Optional one-shot account-type override — handy with --attach, where there
+    # may be no saved profile yet. Persisted so URLs + source filtering line up.
+    if getattr(args, "work", False) or getattr(args, "personal", False):
+        save_profile(account_id, account_type=("personal" if args.personal else "work"))
+
+    # --attach reuses a live, already-signed-in Edge, so no saved login is needed.
+    if not args.attach and not paths().storage_state(account_id).is_file():
         print(
             f"error: no storage state for {account_id}; run `m365-lake login {args.company}` first",
             file=sys.stderr,
@@ -226,6 +240,10 @@ def cmd_scrape(args: argparse.Namespace) -> int:
     run_kwargs = {"headless": not args.show}
     if proxy_override is not None:
         run_kwargs["proxy_override"] = proxy_override
+    if args.attach:
+        run_kwargs["attach"] = True
+        run_kwargs["attach_port"] = args.attach_port
+        ui.info("attach", f"using an already-signed-in Edge on port {args.attach_port}")
     reports = asyncio.run(
         _run_sources(account_id, display, sources, args.max_items, args.full, **run_kwargs)
     )
@@ -705,6 +723,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--show", action="store_true", help="run with a visible browser window (debug)")
     sp.add_argument("--proxy", default=None,
                     help="override proxy for this run (or 'direct' to bypass)")
+    sp.add_argument("--attach", action="store_true",
+                    help="attach to an already-signed-in Microsoft Edge over its debug port "
+                         "instead of a saved login (close Edge first; the tool restarts it)")
+    sp.add_argument("--attach-port", type=int, default=9222,
+                    help="Edge remote-debugging port to attach to (default 9222)")
+    grp = sp.add_mutually_exclusive_group()
+    grp.add_argument("--work", action="store_true",
+                     help="treat this company as a work/school account for this run")
+    grp.add_argument("--personal", action="store_true",
+                     help="treat this company as a personal account for this run")
     sp.set_defaults(func=cmd_scrape)
 
     sp = sub.add_parser("proxy", help="view, set, test, or clear the machine-wide browser proxy")

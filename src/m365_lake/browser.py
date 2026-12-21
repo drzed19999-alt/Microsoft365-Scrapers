@@ -13,6 +13,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import shutil
+import subprocess
 from pathlib import Path
 from types import TracebackType
 from typing import Any
@@ -180,6 +182,140 @@ class BrowserSession:
 
     async def new_page(self):
         return await self.context.new_page()
+
+
+# Where Microsoft Edge usually lives, so --attach can start it with a debug port.
+_EDGE_PATHS = [
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+]
+
+
+def _find_edge() -> str | None:
+    for p in _EDGE_PATHS:
+        if Path(p).is_file():
+            return p
+    return shutil.which("msedge") or shutil.which("msedge.exe")
+
+
+def _cdp_alive(port: int) -> bool:
+    """True if an Edge/Chromium DevTools endpoint is already listening on port."""
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1) as r:
+            return getattr(r, "status", 200) == 200
+    except Exception:
+        return False
+
+
+class AttachedSession:
+    """Scrape through an EXISTING, already-signed-in Microsoft Edge by attaching
+    over its DevTools (CDP) port, instead of launching a fresh, isolated browser.
+
+    This reuses the real Edge profile's cookies, so a work/school account behind
+    Conditional Access never has to re-authenticate — the live session already
+    passed MFA / device checks. Edge must expose a remote-debugging port; if none
+    is listening we try to start Edge with one, which only works when Edge is
+    otherwise CLOSED (Edge won't open the port for an already-running profile).
+
+    It never closes the user's Edge: on exit it closes only the tabs it opened and
+    drops the CDP connection. Exposes the same surface the scrapers rely on
+    (new_page, context, account_id/account_type, headless=False, proxy_override).
+    """
+
+    def __init__(self, account_id: str, *, port: int = 9222, launch: bool = True) -> None:
+        self.account_id = account_id
+        self.account_type = account_type(account_id)
+        self.headless = False           # a visible, attached window
+        self.proxy_override = None      # the live Edge decides its own network
+        self.proxy = None
+        self.port = port
+        self.launch = launch
+        self._pw = None
+        self._browser = None
+        self._context = None
+        self._own_pages: list[Any] = []
+
+    async def __aenter__(self) -> "AttachedSession":
+        self._pw = await _playwright()().start()
+        if not _cdp_alive(self.port) and self.launch:
+            self._try_launch_edge()
+
+        browser = None
+        last: Exception | None = None
+        for _ in range(40):  # ~20s for a freshly spawned Edge to open the port
+            try:
+                browser = await self._pw.chromium.connect_over_cdp(
+                    f"http://127.0.0.1:{self.port}"
+                )
+                break
+            except Exception as e:  # noqa: BLE001 - keep trying until the deadline
+                last = e
+                await asyncio.sleep(0.5)
+
+        if browser is None:
+            with contextlib.suppress(Exception):
+                await self._pw.stop()
+            raise CookiesExpired(
+                f"could not attach to Microsoft Edge on port {self.port}: {last}.\n"
+                f"Close ALL Edge windows, then run the scrape again (the tool will "
+                f"start Edge with your logged-in profile), or start Edge yourself "
+                f'first: msedge.exe --remote-debugging-port={self.port}'
+            )
+
+        self._browser = browser
+        # Use the profile's live context (carries the signed-in cookies); never
+        # new_context(), which would be a blank, logged-out session.
+        if browser.contexts:
+            self._context = browser.contexts[0]
+        else:
+            self._context = await browser.new_context(accept_downloads=True)
+        return self
+
+    def _try_launch_edge(self) -> None:
+        edge = _find_edge()
+        if not edge:
+            log.info("Edge executable not found; cannot auto-start it for --attach")
+            return
+        try:
+            # No --user-data-dir: Edge uses the default profile, which holds the
+            # user's sign-in. --no-first-run keeps a clean startup.
+            subprocess.Popen(
+                [edge, f"--remote-debugging-port={self.port}", "--no-first-run"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            log.info("started Edge with remote-debugging-port=%s", self.port)
+        except Exception as e:  # noqa: BLE001
+            log.info("could not auto-start Edge: %s", e)
+
+    @property
+    def context(self):
+        assert self._context is not None, "AttachedSession not entered"
+        return self._context
+
+    async def new_page(self):
+        page = await self.context.new_page()
+        self._own_pages.append(page)
+        return page
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        # Close only the tabs we opened — leave the user's own tabs and window.
+        for page in self._own_pages:
+            with contextlib.suppress(Exception):
+                if not page.is_closed():
+                    await page.close()
+        # Detach WITHOUT closing the browser: for a CDP connection, stopping the
+        # Playwright driver drops the connection and leaves Edge running.
+        if self._pw is not None:
+            with contextlib.suppress(Exception):
+                await self._pw.stop()
 
 
 # Hosts to collect cookies from after an interactive sign-in. Each Microsoft
