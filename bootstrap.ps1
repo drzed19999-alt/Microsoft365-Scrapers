@@ -26,6 +26,33 @@ $ProgressPreference = 'SilentlyContinue'
 
 function Write-Step($m) { Write-Host "`n==> $m" -ForegroundColor Cyan }
 
+function Set-UnsafeHeaderParsing {
+    # Relax .NET's strict HTTP response parser - the source of
+    # "The server committed a protocol violation. Section=ResponseStatusLine".
+    try {
+        $asm = [System.Reflection.Assembly]::GetAssembly([System.Net.Configuration.SettingsSection])
+        $type = $asm.GetType('System.Net.Configuration.SettingsSectionInternal')
+        $bindStatic = [System.Reflection.BindingFlags]'Static,GetProperty,NonPublic'
+        $section = $type.InvokeMember('Section', $bindStatic, $null, $null, @())
+        $bindInst = [System.Reflection.BindingFlags]'NonPublic,Instance'
+        $type.GetField('useUnsafeHeaderParsing', $bindInst).SetValue($section, $true)
+    } catch { }
+}
+
+function Get-Url($url, $outFile) {
+    # Prefer curl.exe (ships with Windows 10 / Server 2019+): it tolerates the
+    # proxy/middlebox responses that make Invoke-WebRequest throw a protocol
+    # violation, follows redirects (-L), and retries transient failures.
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($curl) {
+        & $curl.Source -fL --retry 3 --connect-timeout 30 -o $outFile $url
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $outFile)) { return }
+        Write-Host "    curl download failed (exit $LASTEXITCODE); trying PowerShell..." -ForegroundColor Yellow
+    }
+    Set-UnsafeHeaderParsing
+    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $outFile
+}
+
 function Test-Python311 {
     foreach ($c in @(@('py','-3'), @('python'), @('python3'))) {
         $exe = $c[0]
@@ -65,7 +92,7 @@ function Install-Python {
         $url = 'https://www.python.org/ftp/python/3.12.7/python-3.12.7-amd64.exe'
         $out = Join-Path $env:TEMP 'python-3.12.7-amd64.exe'
         Write-Host "    winget not found; downloading $url"
-        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $out
+        Get-Url $url $out
         Write-Host '    running silent install (all users, add to PATH)'
         $proc = Start-Process -FilePath $out -Wait -PassThru -ArgumentList `
             '/quiet','InstallAllUsers=1','PrependPath=1','Include_pip=1','Include_launcher=1'
@@ -94,7 +121,7 @@ if (Test-Python311) {
 # --- 2. Download the project (no git needed) ------------------------------
 Write-Step "Downloading project to $Dest"
 $zip = Join-Path $env:TEMP 'm365lake.zip'
-Invoke-WebRequest -UseBasicParsing -Uri $ZipUrl -OutFile $zip
+Get-Url $ZipUrl $zip
 $tmp = Join-Path $env:TEMP ('m365lake_' + [guid]::NewGuid().ToString('N'))
 Expand-Archive -Path $zip -DestinationPath $tmp -Force
 $inner = Get-ChildItem -Path $tmp -Directory | Select-Object -First 1
