@@ -709,7 +709,8 @@ def _clean_value(label: str, value: str) -> str:
     return re.sub(r"\s+,", ",", v).strip(" ,")
 
 
-def _records_to_deepen(account_id: str, redo: bool) -> list[tuple]:
+def _records_to_deepen(account_id: str, redo: bool,
+                       objects: tuple[str, ...] = ()) -> list[tuple]:
     """(id, name, object, record_path, stored_meta) for records still to open.
 
     Read straight from the lake, read-only: the ingest server owns writes, and
@@ -738,9 +739,11 @@ def _records_to_deepen(account_id: str, redo: bool) -> list[tuple]:
             meta = {}
         if meta.get("deep") and not redo:
             continue
+        obj = meta.get("object") or folder_id or ""
+        if objects and obj.lower() not in objects:
+            continue
         path = meta.get("record_url") or f"/lightning/r/{item_id}/view"
-        out.append((item_id, subject or item_id,
-                    meta.get("object") or folder_id or "", path, meta))
+        out.append((item_id, subject or item_id, obj, path, meta))
     return out
 
 
@@ -776,7 +779,7 @@ async def _download_doc(page, file_host: str, doc_id: str) -> dict | None:
             "data_b64": base64.b64encode(body).decode("ascii")}
 
 
-def _render_body(name: str, data: dict) -> str:
+def _render_body(name: str, data: dict, self_id: str = "") -> str:
     """Lay the record out as readable text for search and for the viewer."""
     out = [name, ""]
     for sec in data.get("sections", []):
@@ -788,11 +791,17 @@ def _render_body(name: str, data: dict) -> str:
         out += [f"{lab}: {val}" for lab, val in pairs]
         out.append("")
     for lst in data.get("lists", []):
-        if not lst.get("rows") and not lst.get("count"):
+        rows, seen_href = [], set()
+        for text, href in lst.get("rows", []):
+            if (self_id and self_id in href) or href in seen_href:
+                continue
+            seen_href.add(href)
+            rows.append(text)
+        if not rows and not lst.get("count"):
             continue
         shown = "+" if lst.get("truncated") else ""
         out.append(f"## {lst['name']} ({lst['count']}{shown})")
-        out += [f"- {text}" for text, _href in lst.get("rows", [])]
+        out += [f"- {t}" for t in rows]
         out.append("")
     return "\n".join(out).strip()
 
@@ -802,22 +811,24 @@ async def _scrape_record(page, ctx, origin: str, file_host: str, rec, report) ->
     rid, name, obj, path, meta = rec
     url = path if path.startswith("http") else origin + path
     await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
-    await page.wait_for_timeout(2200)
+    await page.wait_for_timeout(700)
     if _looks_like_login(page.url):
         raise _SessionExpired(page.url)
 
-    for _ in range(25):  # the layout may still be painting
+    # Poll for the layout rather than waiting a fixed slice: most records paint
+    # well inside a second, and at 22k records every spare second is six hours.
+    for _ in range(40):
         if await page.evaluate(_LAYOUT_COUNT_JS):
             break
-        await page.wait_for_timeout(500)
+        await page.wait_for_timeout(400)
 
     # Related lists load only as their card comes into view: scrolling to the
     # bottom renders the headers and leaves every row behind.
     ncards = await page.evaluate(_ARTICLE_COUNT_JS)
     for i in range(min(ncards, 30)):
         await page.evaluate(_SCROLL_CARD_JS, i)
-        await page.wait_for_timeout(220)
-    await page.wait_for_timeout(800)
+        await page.wait_for_timeout(120)
+    await page.wait_for_timeout(700)
 
     data = await page.evaluate(_RECORD_JS)
 
@@ -854,10 +865,23 @@ async def _scrape_record(page, ctx, origin: str, file_host: str, rec, report) ->
             if cleaned:
                 fields[lab] = cleaned
 
+    # Each related row links both the related record AND this one (an order
+    # links its contact, a contact links its account), so the parent's own link
+    # repeats down the list. Drop it: it is noise, and it is already the record
+    # we are standing on.
+    def _rows(lst):
+        out, seen_href = [], set()
+        for text, href in lst.get("rows", []):
+            if rid in href or href in seen_href:
+                continue
+            seen_href.add(href)
+            out.append({"name": text, "url": origin + href})
+        return out
+
     related = [{
         "name": l["name"], "count": l.get("count"), "truncated": l.get("truncated"),
         "view_all": (origin + l["viewAll"]) if l.get("viewAll") else None,
-        "rows": [{"name": t, "url": origin + h} for t, h in l.get("rows", [])],
+        "rows": _rows(l),
     } for l in data.get("lists", [])]
 
     await ctx.ingest.post_item({
@@ -868,7 +892,7 @@ async def _scrape_record(page, ctx, origin: str, file_host: str, rec, report) ->
         "folder_id": obj,
         "item_type": obj,
         "subject": name,
-        "body_text": _render_body(name, data),
+        "body_text": _render_body(name, data, rid),
         "attachments": attachments,
         "raw_meta": {
             **meta,
@@ -886,7 +910,8 @@ async def _scrape_record(page, ctx, origin: str, file_host: str, rec, report) ->
 
 async def _deep_pass(page, ctx, origin: str, report) -> None:
     """Open every stored record that has no detail yet. Resumable by design."""
-    pending = _records_to_deepen(ctx.account_id, redo=ctx.full)
+    objects = tuple(o.lower() for o in (ctx.deep_objects or ()))
+    pending = _records_to_deepen(ctx.account_id, redo=ctx.full, objects=objects)
     if not pending:
         ui.ok(SOURCE, "record detail: every stored record already has it")
         return
@@ -895,7 +920,8 @@ async def _deep_pass(page, ctx, origin: str, report) -> None:
 
     file_host = origin.replace("lightning.force.com", "file.force.com")
     total = len(pending)
-    ui.step(SOURCE, f"record detail: opening {total} record(s)")
+    scope = f" [{', '.join(ctx.deep_objects)}]" if ctx.deep_objects else ""
+    ui.step(SOURCE, f"record detail: opening {total} record(s){scope}")
     started = time.monotonic()
 
     for done, rec in enumerate(pending, start=1):

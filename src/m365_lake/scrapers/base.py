@@ -47,6 +47,10 @@ class ScrapeContext:
     # Open each record's own page for its full detail (Salesforce). Off by
     # default: it is an overnight pass, not something a daily update should do.
     deep: bool = False
+    # Restrict the deep pass to these objects (Salesforce). Empty means all;
+    # it matters because one object can dwarf the rest - 15,972 Cases against
+    # 2,416 Accounts - and whole-org detail is a multi-day run.
+    deep_objects: tuple[str, ...] = ()
 
 
 class IngestClient:
