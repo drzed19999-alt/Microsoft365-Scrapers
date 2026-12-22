@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import re
+from urllib.parse import parse_qs, urlsplit
 
 from m365_lake import log_ui as ui
 from m365_lake.config import paths, salesforce_cookie_domains, salesforce_landings
@@ -55,9 +56,25 @@ _LOGIN_MARKERS = (
 )
 
 
+# An unauthenticated request is bounced to the org front door as
+#   https://<org>.my.salesforce.com/?ec=302&startURL=<where you were going>
+# "ec" is Salesforce's error code: 301/302 both mean "you must log in". That URL
+# carries no /login segment, so the markers above miss it entirely and a dead
+# session becomes indistinguishable from an empty org - which is how it actually
+# failed: every list view rendered zero rows and reported "no rows rendered"
+# instead of saying the session had expired.
+_LOGIN_EC = {"301", "302"}
+
+
 def _looks_like_login(url: str) -> bool:
     low = url.lower()
-    return any(m in low for m in _LOGIN_MARKERS)
+    if any(m in low for m in _LOGIN_MARKERS):
+        return True
+    try:
+        params = parse_qs(urlsplit(low).query)
+    except ValueError:  # malformed URL - treat as "not a login page"
+        return False
+    return bool(set(params.get("ec", [])) & _LOGIN_EC)
 
 
 async def _dump(page, account_id: str, label: str) -> str:
