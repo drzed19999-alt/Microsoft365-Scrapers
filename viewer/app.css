@@ -198,9 +198,13 @@ main{display:grid;grid-template-columns:240px 400px 1fr;height:calc(100vh - var(
    makes a scrape checkable against the org at a glance. Every colour below is
    an existing variable - nothing borrows Salesforce's own palette. */
 
-main.sf{grid-template-columns:240px 1fr 0}
+/* Two tracks, and the list and the record share the second one. A
+   display:none grid child leaves the grid entirely, so with three tracks
+   (240px 0 1fr) hiding the list moved the record into the 0px track: it
+   rendered, at zero width, beside an empty 1fr column. Pin both explicitly. */
+main.sf{grid-template-columns:240px minmax(0,1fr)}
+main.sf .items,main.sf .reading{grid-column:2;grid-row:1}
 main.sf .reading{display:none}
-main.sf.sf-open{grid-template-columns:240px 0 1fr}
 main.sf.sf-open .items{display:none}
 main.sf.sf-open .reading{display:block;background:var(--bg)}
 
