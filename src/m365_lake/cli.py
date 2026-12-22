@@ -177,6 +177,7 @@ async def _run_sources(
     max_items: int | None,
     full: bool,
     headless: bool,
+    deep: bool = False,
     proxy_override: str | None = None,
     attach: bool = False,
     edge_profile: str = "Default",
@@ -197,6 +198,7 @@ async def _run_sources(
                 browser=browser,
                 full=full,
                 max_items=max_items,
+                deep=deep,
             )
             for src in sources:
                 fn = SCRAPERS.get(src)
@@ -258,6 +260,8 @@ def cmd_scrape(args: argparse.Namespace) -> int:
 
     _ensure_server_running()
     run_kwargs = {"headless": not args.show}
+    if getattr(args, "deep", False):
+        run_kwargs["deep"] = True
     if proxy_override is not None:
         run_kwargs["proxy_override"] = proxy_override
     if args.attach:
@@ -742,6 +746,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--source", choices=ALL_SOURCES + ["all"], default="all")
     sp.add_argument("--max-items", type=int, default=None)
     sp.add_argument("--full", action="store_true", help="ignore seen-ids; re-fetch everything")
+    sp.add_argument("--deep", action="store_true",
+                    help="Salesforce: open every record's own page for all its fields, "
+                         "related lists and attachments (slow; resumable)")
     sp.add_argument("--show", action="store_true", help="run with a visible browser window (debug)")
     sp.add_argument("--proxy", default=None,
                     help="override proxy for this run (or 'direct' to bypass)")

@@ -44,6 +44,9 @@ class ScrapeContext:
     browser: Any  # m365_lake.browser.BrowserSession, loose-typed to avoid cycles
     full: bool = False
     max_items: int | None = None
+    # Open each record's own page for its full detail (Salesforce). Off by
+    # default: it is an overnight pass, not something a daily update should do.
+    deep: bool = False
 
 
 class IngestClient:

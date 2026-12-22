@@ -18,10 +18,15 @@ biodesix DOM, not guessed:
 """
 from __future__ import annotations
 
+import base64
 import contextlib
+import json
 import logging
 import re
-from urllib.parse import parse_qs, urlsplit
+import sqlite3
+import time
+from datetime import datetime, timezone
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from m365_lake import log_ui as ui
 from m365_lake.config import paths, salesforce_cookie_domains, salesforce_landings
@@ -162,7 +167,10 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
                 if budget is not None:
                     budget -= got
 
-        if not any_rows and not report.errors:
+        if ctx.deep:
+            await _deep_pass(page, ctx, origin, report)
+
+        if not any_rows and not report.errors and not ctx.deep:
             msg = (
                 "reached the org but no records rendered in any list view — the "
                 "Recently Viewed lists may be empty. Dumps saved for review."
@@ -567,3 +575,346 @@ async def _extract_object(page, ctx, obj: str, origin: str, seen: set, budget: i
     else:
         ui.ok(SOURCE, f"  ↳ {obj}: {total_new} record(s) across {len(targets)} view(s)")
     return total_new
+
+
+# ===================================================================== deep
+# Everything below opens each record's own detail page and pulls what the list
+# view cannot see: every field, every related list, and every attached file.
+# Pinned against the real biodesix DOM (see sf_diag_record.py / sf_diag_file.py),
+# never guessed.
+
+
+class _SessionExpired(RuntimeError):
+    """Salesforce bounced us to the front door part-way through a long run."""
+
+
+# Field values live inside their own shadow root - sometimes two deep - so
+# innerText and textContent on the host both return "". Read the COMPOSED tree:
+# a shadow root replaces its host's light children, and <slot> resolves to its
+# assigned nodes. That is what the browser actually paints.
+_DEEP_TEXT_JS = r"""
+  const _deepText = (root) => {
+    const parts = [];
+    const walk = (n) => {
+      if (!n) return;
+      if (n.nodeType === 3) { parts.push(n.nodeValue); return; }
+      if (n.nodeType !== 1) return;
+      if (n.tagName === 'SLOT') {
+        let assigned = [];
+        try { assigned = n.assignedNodes({flatten: true}); } catch (e) {}
+        if (assigned.length) { assigned.forEach(walk); return; }
+      }
+      if (n.shadowRoot) { n.shadowRoot.childNodes.forEach(walk); return; }
+      n.childNodes.forEach(walk);
+    };
+    walk(root);
+    return parts.join(' ').replace(/\s+/g, ' ').trim();
+  };
+"""
+
+_LAYOUT_COUNT_JS = r"""() => {
+""" + _DQA_JS + r"""
+  return _dqa(document, 'records-record-layout-item').length;
+}"""
+
+_ARTICLE_COUNT_JS = r"""() => {
+""" + _DQA_JS + r"""
+  return _dqa(document, 'article').length;
+}"""
+
+_SCROLL_CARD_JS = r"""(i) => {
+""" + _DQA_JS + r"""
+  const c = _dqa(document, 'article')[i];
+  if (c) { try { c.scrollIntoView({block: 'center'}); } catch (e) {} }
+}"""
+
+# One evaluate per record: sections + fields, related lists, attached documents.
+_RECORD_JS = r"""() => {
+""" + _DQA_JS + _DEEP_TEXT_JS + r"""
+  const sections = _dqa(document, 'records-record-layout-section').map(sec => {
+    const h = _dqa(sec, 'h3')[0] || _dqa(sec, 'h2')[0];
+    return {
+      title: h ? _deepText(h).slice(0, 80) : '',
+      fields: _dqa(sec, 'records-record-layout-item').map(it => {
+        const l = _dqa(it, '.test-id__field-label')[0];
+        const v = _dqa(it, '.test-id__field-value')[0];
+        return [l ? _deepText(l) : '', v ? _deepText(v) : ''];
+      }).filter(p => p[0]),
+    };
+  });
+
+  // A genuine related list's header ends in "(N)" or "(3+)". The hover preview
+  // panels Lightning nests in the page never do, which is what separates them.
+  const lists = [];
+  const seenName = new Set();
+  for (const card of _dqa(document, 'article')) {
+    const h = _dqa(card, 'h2')[0] || _dqa(card, 'h3')[0];
+    if (!h) continue;
+    const title = _deepText(h);
+    const m = title.match(/^(.*?)\s*\((\d+)(\+?)\)$/);
+    if (!m || seenName.has(m[1])) continue;
+    seenName.add(m[1]);
+    let viewAll = '';
+    const rows = [];
+    for (const a of _dqa(card, 'a[href]')) {
+      const href = a.getAttribute('href') || '';
+      const text = _deepText(a);
+      if (href.indexOf('/related/') >= 0) { if (!viewAll) viewAll = href; continue; }
+      if (!text || href.indexOf('/lightning/r/') < 0) continue;
+      rows.push([text.slice(0, 120), href]);
+    }
+    lists.push({name: m[1], count: parseInt(m[2], 10), truncated: m[3] === '+',
+                rows: rows.slice(0, 50), viewAll: viewAll});
+  }
+
+  return {sections: sections, lists: lists, docs: _docs()};
+
+  function _docs() {
+    const out = []; const seen = new Set();
+    for (const a of _dqa(document, "a[href*='ContentDocument']")) {
+      const m = (a.getAttribute('href') || '').match(/ContentDocument\/(\w{15,18})/);
+      if (m && !seen.has(m[1])) { seen.add(m[1]); out.push([_deepText(a).slice(0, 150), m[1]]); }
+    }
+    return out;
+  }
+}"""
+
+# Same document sweep, for the attachments "View All" page.
+_DOCS_JS = r"""() => {
+""" + _DQA_JS + _DEEP_TEXT_JS + r"""
+  const out = []; const seen = new Set();
+  for (const a of _dqa(document, "a[href*='ContentDocument']")) {
+    const m = (a.getAttribute('href') || '').match(/ContentDocument\/(\w{15,18})/);
+    if (m && !seen.has(m[1])) { seen.add(m[1]); out.push([_deepText(a).slice(0, 150), m[1]]); }
+  }
+  return out;
+}"""
+
+# Lightning glues its affordances into the value text: an owner reads
+# "Elicia Sanseverino Preview Change Owner", a checkbox "False KOL".
+_VALUE_NOISE = (" Change Owner", " Change Record Type",
+                " Preview", " Show Actions", " Show actions")
+
+
+def _clean_value(label: str, value: str) -> str:
+    """Strip the button labels Lightning renders inside a field's value."""
+    v = value
+    for noise in _VALUE_NOISE:
+        v = v.replace(noise, "")
+    v = re.sub(r"\s+", " ", v).strip()
+    # A checkbox renders as "True <its own label>" / "False <its own label>".
+    for flag in ("True", "False"):
+        if v == f"{flag} {label}".strip() or v == flag:
+            return flag
+    return re.sub(r"\s+,", ",", v).strip(" ,")
+
+
+def _records_to_deepen(account_id: str, redo: bool) -> list[tuple]:
+    """(id, name, object, record_path, stored_meta) for records still to open.
+
+    Read straight from the lake, read-only: the ingest server owns writes, and
+    this is the only place that knows which records already carry detail. Going
+    through the DB (rather than a per-run list) is what makes the pass
+    resumable - a run that dies at record 900 of 5533 resumes at 901.
+    """
+    db = paths().db
+    if not db.is_file():
+        return []
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        rows = con.execute(
+            "SELECT item_id, subject, folder_id, raw_meta_json FROM items "
+            "WHERE account_id=? AND source=?",
+            (account_id, SOURCE),
+        ).fetchall()
+    finally:
+        con.close()
+
+    out = []
+    for item_id, subject, folder_id, meta_json in rows:
+        try:
+            meta = json.loads(meta_json or "{}")
+        except Exception:
+            meta = {}
+        if meta.get("deep") and not redo:
+            continue
+        path = meta.get("record_url") or f"/lightning/r/{item_id}/view"
+        out.append((item_id, subject or item_id,
+                    meta.get("object") or folder_id or "", path, meta))
+    return out
+
+
+async def _download_doc(page, file_host: str, doc_id: str) -> dict | None:
+    """Fetch one file's bytes straight from Salesforce's content endpoint.
+
+    /sfc/servlet.shepherd/document/download/<069...> serves the file itself,
+    with its real name in content-disposition, using the session cookies the
+    bridge already holds for the file.force.com host. No clicking, so none of
+    OneDrive's download races. An unauthenticated request answers 200 with an
+    HTML redirect page, so the body is checked rather than the status.
+    """
+    url = f"{file_host}/sfc/servlet.shepherd/document/download/{doc_id}"
+    try:
+        resp = await page.context.request.get(url, timeout=120_000)
+    except Exception as e:
+        log.debug("download %s failed: %s", doc_id, e)
+        return None
+    if resp.status != 200:
+        log.debug("download %s -> HTTP %s", doc_id, resp.status)
+        return None
+    body = await resp.body()
+    if not body:
+        return None
+    head = body[:400].lstrip().lower()
+    if head.startswith(b"<!doctype") or b"<html" in head:
+        log.debug("download %s returned HTML, not a file", doc_id)
+        return None
+    disp = resp.headers.get("content-disposition", "")
+    m = re.search(r"filename\*?=(?:UTF-8'')?\"?([^\";]+)", disp)
+    name = unquote(m.group(1)).strip() if m else f"{doc_id}.bin"
+    return {"filename": name, "byte_size": len(body),
+            "data_b64": base64.b64encode(body).decode("ascii")}
+
+
+def _render_body(name: str, data: dict) -> str:
+    """Lay the record out as readable text for search and for the viewer."""
+    out = [name, ""]
+    for sec in data.get("sections", []):
+        pairs = [(lab, _clean_value(lab, val)) for lab, val in sec.get("fields", [])]
+        pairs = [(lab, val) for lab, val in pairs if val]
+        if not pairs:
+            continue
+        out.append(f"## {sec.get('title') or 'Details'}")
+        out += [f"{lab}: {val}" for lab, val in pairs]
+        out.append("")
+    for lst in data.get("lists", []):
+        if not lst.get("rows") and not lst.get("count"):
+            continue
+        shown = "+" if lst.get("truncated") else ""
+        out.append(f"## {lst['name']} ({lst['count']}{shown})")
+        out += [f"- {text}" for text, _href in lst.get("rows", [])]
+        out.append("")
+    return "\n".join(out).strip()
+
+
+async def _scrape_record(page, ctx, origin: str, file_host: str, rec, report) -> None:
+    """Open one record page and store its fields, related lists and files."""
+    rid, name, obj, path, meta = rec
+    url = path if path.startswith("http") else origin + path
+    await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+    await page.wait_for_timeout(2200)
+    if _looks_like_login(page.url):
+        raise _SessionExpired(page.url)
+
+    for _ in range(25):  # the layout may still be painting
+        if await page.evaluate(_LAYOUT_COUNT_JS):
+            break
+        await page.wait_for_timeout(500)
+
+    # Related lists load only as their card comes into view: scrolling to the
+    # bottom renders the headers and leaves every row behind.
+    ncards = await page.evaluate(_ARTICLE_COUNT_JS)
+    for i in range(min(ncards, 30)):
+        await page.evaluate(_SCROLL_CARD_JS, i)
+        await page.wait_for_timeout(220)
+    await page.wait_for_timeout(800)
+
+    data = await page.evaluate(_RECORD_JS)
+
+    docs = {doc_id: title for title, doc_id in data.get("docs", [])}
+    # The card shows only the first few files; the rest are behind View All.
+    # Most records have none, so this extra load is rare and buys completeness.
+    for lst in data.get("lists", []):
+        if not re.search(r"attach|file|note", lst.get("name", ""), re.I):
+            continue
+        if lst.get("count") and lst.get("viewAll"):
+            try:
+                await page.goto(origin + lst["viewAll"],
+                                wait_until="domcontentloaded", timeout=60_000)
+                await page.wait_for_timeout(3500)
+                for title, doc_id in await page.evaluate(_DOCS_JS):
+                    docs.setdefault(doc_id, title)
+            except Exception as e:
+                log.debug("attachments view-all failed for %s: %s", rid, e)
+
+    attachments = []
+    for doc_id, title in docs.items():
+        payload = await _download_doc(page, file_host, doc_id)
+        if payload:
+            attachments.append(payload)
+            report.attachments += 1
+            report.bytes_downloaded += payload["byte_size"]
+        else:
+            report.errors.append(f"salesforce_file {rid}/{doc_id}: not downloaded")
+
+    fields: dict[str, str] = {}
+    for sec in data.get("sections", []):
+        for lab, val in sec.get("fields", []):
+            cleaned = _clean_value(lab, val)
+            if cleaned:
+                fields[lab] = cleaned
+
+    related = [{
+        "name": l["name"], "count": l.get("count"), "truncated": l.get("truncated"),
+        "view_all": (origin + l["viewAll"]) if l.get("viewAll") else None,
+        "rows": [{"name": t, "url": origin + h} for t, h in l.get("rows", [])],
+    } for l in data.get("lists", [])]
+
+    await ctx.ingest.post_item({
+        "account_id": ctx.account_id,
+        "display_name": ctx.display_name,
+        "source": SOURCE,
+        "item_id": rid,
+        "folder_id": obj,
+        "item_type": obj,
+        "subject": name,
+        "body_text": _render_body(name, data),
+        "attachments": attachments,
+        "raw_meta": {
+            **meta,
+            "object": obj,
+            "record_url": url,
+            "deep": True,
+            "deep_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "fields": fields,
+            "related": related,
+            "files": [{"document_id": d, "title": t} for d, t in docs.items()],
+        },
+    })
+    report.items_updated += 1
+
+
+async def _deep_pass(page, ctx, origin: str, report) -> None:
+    """Open every stored record that has no detail yet. Resumable by design."""
+    pending = _records_to_deepen(ctx.account_id, redo=ctx.full)
+    if not pending:
+        ui.ok(SOURCE, "record detail: every stored record already has it")
+        return
+    if ctx.max_items:
+        pending = pending[: ctx.max_items]
+
+    file_host = origin.replace("lightning.force.com", "file.force.com")
+    total = len(pending)
+    ui.step(SOURCE, f"record detail: opening {total} record(s)")
+    started = time.monotonic()
+
+    for done, rec in enumerate(pending, start=1):
+        try:
+            await _scrape_record(page, ctx, origin, file_host, rec, report)
+        except _SessionExpired:
+            msg = (f"session expired after {done - 1} of {total} records. "
+                   "Re-send the bridge from the extension and run this again - "
+                   "it resumes from where it stopped, nothing is lost.")
+            ui.warn(SOURCE, msg)
+            report.errors.append(f"salesforce_deep_session: {msg}")
+            return
+        except Exception as e:
+            ui.warn(SOURCE, f"  \u21b3 {rec[1][:40]}: {e}")
+            report.errors.append(f"salesforce_deep {rec[0]}: {e}")
+
+        if done % 10 == 0 or done == total:
+            elapsed = time.monotonic() - started
+            left = (total - done) * (elapsed / done)
+            ui.info(SOURCE, f"  \u00b7 {done}/{total} records "
+                            f"({elapsed / 60:.1f}m elapsed, ~{left / 60:.0f}m left, "
+                            f"{report.attachments} file(s))")

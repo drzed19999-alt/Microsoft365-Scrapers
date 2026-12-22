@@ -19,33 +19,9 @@ import sys
 
 from m365_lake.browser import BrowserSession
 from m365_lake.config import paths, salesforce_landings
-from m365_lake.scrapers.salesforce import _DQA_JS, _looks_like_login
+from m365_lake.scrapers.salesforce import _DEEP_TEXT_JS, _DQA_JS, _looks_like_login
 
 ACCOUNT = "biodesix"
-
-# Reading a field value needs the COMPOSED tree, not the light DOM: the value
-# sits inside its own shadow root, so innerText/textContent on the host return
-# "". Walk shadow roots in place of light children, and resolve <slot> to its
-# assigned nodes, which is what the browser actually paints.
-_DEEP_TEXT_JS = r"""
-  const _deepText = (root) => {
-    const parts = [];
-    const walk = (n) => {
-      if (!n) return;
-      if (n.nodeType === 3) { parts.push(n.nodeValue); return; }
-      if (n.nodeType !== 1) return;
-      if (n.tagName === 'SLOT') {
-        let assigned = [];
-        try { assigned = n.assignedNodes({flatten: true}); } catch (e) {}
-        if (assigned.length) { assigned.forEach(walk); return; }
-      }
-      if (n.shadowRoot) { n.shadowRoot.childNodes.forEach(walk); return; }
-      n.childNodes.forEach(walk);
-    };
-    walk(root);
-    return parts.join(' ').replace(/\s+/g, ' ').trim();
-  };
-"""
 
 # Count how many of each candidate structure exists, piercing shadow DOM.
 PROBE_JS = r"""(sels) => {
