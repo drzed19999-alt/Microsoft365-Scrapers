@@ -275,3 +275,8 @@ table.sf-table{border-collapse:separate;border-spacing:0;width:max-content;min-w
 .sf-viewall{display:inline-block;margin-top:.5rem;font-size:.75rem;color:var(--muted);text-decoration:none;
   border-bottom:1px dotted var(--muted-2)}
 .sf-viewall:hover{color:var(--gold);border-bottom-color:var(--gold)}
+
+#fatal{position:fixed;left:0;right:0;bottom:0;z-index:999;display:none;
+  background:var(--panel);border-top:2px solid var(--danger);color:var(--danger);
+  font-family:var(--mono);font-size:.78rem;line-height:1.5;padding:.6rem .9rem;
+  white-space:pre-wrap;max-height:40vh;overflow:auto}

@@ -340,11 +340,25 @@ async def serve_viewer(request: web.Request) -> web.Response | web.FileResponse:
     # app rather than a stale file, and costs a round of "did you hard refresh?".
     # It is a loopback server reading from disk per request; revalidating always
     # costs nothing worth having.
-    return web.FileResponse(candidate, headers={
+    no_cache = {
         "Cache-Control": "no-cache, no-store, must-revalidate",
         "Pragma": "no-cache",
         "Expires": "0",
-    })
+    }
+    # Stamp the asset links in index.html with their file's mtime. no-store on
+    # its own still lets a browser reuse an app.js it fetched earlier under the
+    # old headers; a URL it has never seen cannot come from any cache.
+    if candidate.name == "index.html":
+        try:
+            html = candidate.read_text(encoding="utf-8")
+            for asset in ("app.js", "app.css"):
+                f = viewer_root / asset
+                if f.is_file():
+                    html = html.replace(f"/{asset}", f"/{asset}?v={int(f.stat().st_mtime)}")
+            return web.Response(text=html, content_type="text/html", headers=no_cache)
+        except Exception:
+            pass  # fall through to serving the file as-is
+    return web.FileResponse(candidate, headers=no_cache)
 
 
 def build_app(db_path: Path | None = None, blob_root: Path | None = None, viewer_root: Path | None = None) -> web.Application:

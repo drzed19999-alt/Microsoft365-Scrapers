@@ -108,6 +108,18 @@ async function api(path, params){
   return r.json();
 }
 
+// An uncaught error anywhere used to vanish into the console, leaving a blank
+// pane and no way to tell a bug from an empty result. Put it on the page.
+function showFatal(what, err){
+  const msg = (err && (err.stack || err.message)) || String(err);
+  let bar = document.getElementById("fatal");
+  if (!bar){ bar = document.createElement("div"); bar.id = "fatal"; document.body.appendChild(bar); }
+  bar.textContent = what + ": " + msg;
+  bar.style.display = "block";
+}
+window.addEventListener("error", e => showFatal("Script error", e.error || e.message));
+window.addEventListener("unhandledrejection", e => showFatal("Unhandled promise", e.reason));
+
 // ---------- Accounts ----------
 async function loadAccounts(initial=false){
   const { accounts } = await api("/accounts");
