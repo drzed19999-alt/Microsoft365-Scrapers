@@ -179,6 +179,7 @@ async def _run_sources(
     headless: bool,
     deep: bool = False,
     deep_objects: tuple[str, ...] = (),
+    deep_only: bool = False,
     proxy_override: str | None = None,
     attach: bool = False,
     edge_profile: str = "Default",
@@ -201,6 +202,7 @@ async def _run_sources(
                 max_items=max_items,
                 deep=deep,
                 deep_objects=deep_objects,
+                deep_only=deep_only,
             )
             for src in sources:
                 fn = SCRAPERS.get(src)
@@ -262,6 +264,8 @@ def cmd_scrape(args: argparse.Namespace) -> int:
 
     _ensure_server_running()
     run_kwargs = {"headless": not args.show}
+    if getattr(args, "deep_only", False):
+        run_kwargs["deep_only"] = True
     if getattr(args, "deep", False):
         run_kwargs["deep"] = True
         if getattr(args, "deep_object", None):
@@ -757,6 +761,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--deep-object", default=None,
                     help="limit --deep to these objects, comma separated "
                          "(e.g. Account,Contact). Default: every object.")
+    sp.add_argument("--deep-only", action="store_true",
+                    help="skip the list views and resume the record pass straight away")
     sp.add_argument("--show", action="store_true", help="run with a visible browser window (debug)")
     sp.add_argument("--proxy", default=None,
                     help="override proxy for this run (or 'direct' to bypass)")

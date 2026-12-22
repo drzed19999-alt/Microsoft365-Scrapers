@@ -51,6 +51,10 @@ class ScrapeContext:
     # it matters because one object can dwarf the rest - 15,972 Cases against
     # 2,416 Accounts - and whole-org detail is a multi-day run.
     deep_objects: tuple[str, ...] = ()
+    # Go straight to the record pass, skipping the list-view sweep. For
+    # resuming a long deep run: the rows are already in the lake, and
+    # re-walking 85 Case views first costs half an hour for nothing.
+    deep_only: bool = False
 
 
 class IngestClient:

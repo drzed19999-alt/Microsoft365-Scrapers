@@ -158,7 +158,10 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
         budget = ctx.max_items
 
         any_rows = False
-        for obj in _LIST_OBJECTS:
+        objects_to_list = () if ctx.deep_only else _LIST_OBJECTS
+        if ctx.deep_only:
+            ui.info(SOURCE, "skipping the list views: resuming the record pass")
+        for obj in objects_to_list:
             if budget is not None and budget <= 0:
                 break
             got = await _extract_object(page, ctx, obj, origin, seen, budget, report)
@@ -167,10 +170,10 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
                 if budget is not None:
                     budget -= got
 
-        if ctx.deep:
+        if ctx.deep or ctx.deep_only:
             await _deep_pass(page, ctx, origin, report)
 
-        if not any_rows and not report.errors and not ctx.deep:
+        if not any_rows and not report.errors and not ctx.deep and not ctx.deep_only:
             msg = (
                 "reached the org but no records rendered in any list view — the "
                 "Recently Viewed lists may be empty. Dumps saved for review."
