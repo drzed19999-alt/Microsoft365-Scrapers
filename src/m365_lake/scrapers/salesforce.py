@@ -713,7 +713,8 @@ def _clean_value(label: str, value: str) -> str:
 
 
 def _records_to_deepen(account_id: str, redo: bool,
-                       objects: tuple[str, ...] = ()) -> list[tuple]:
+                       objects: tuple[str, ...] = (),
+                       match: str = "") -> list[tuple]:
     """(id, name, object, record_path, stored_meta) for records still to open.
 
     Read straight from the lake, read-only: the ingest server owns writes, and
@@ -744,6 +745,8 @@ def _records_to_deepen(account_id: str, redo: bool,
             continue
         obj = meta.get("object") or folder_id or ""
         if objects and obj.lower() not in objects:
+            continue
+        if match and match not in (subject or "").lower():
             continue
         path = meta.get("record_url") or f"/lightning/r/{item_id}/view"
         out.append((item_id, subject or item_id, obj, path, meta))
@@ -914,9 +917,16 @@ async def _scrape_record(page, ctx, origin: str, file_host: str, rec, report) ->
 async def _deep_pass(page, ctx, origin: str, report) -> None:
     """Open every stored record that has no detail yet. Resumable by design."""
     objects = tuple(o.lower() for o in (ctx.deep_objects or ()))
-    pending = _records_to_deepen(ctx.account_id, redo=ctx.full, objects=objects)
+    match = (ctx.deep_match or "").strip().lower()
+    # A name match is for checking one record, so re-open it even if it already
+    # has detail - otherwise the second check silently does nothing.
+    pending = _records_to_deepen(ctx.account_id, redo=ctx.full or bool(match),
+                                 objects=objects, match=match)
     if not pending:
-        ui.ok(SOURCE, "record detail: every stored record already has it")
+        if match:
+            ui.warn(SOURCE, f"record detail: no stored record matches {ctx.deep_match!r}")
+        else:
+            ui.ok(SOURCE, "record detail: every stored record already has it")
         return
     if ctx.max_items:
         pending = pending[: ctx.max_items]
@@ -924,6 +934,8 @@ async def _deep_pass(page, ctx, origin: str, report) -> None:
     file_host = origin.replace("lightning.force.com", "file.force.com")
     total = len(pending)
     scope = f" [{', '.join(ctx.deep_objects)}]" if ctx.deep_objects else ""
+    if match:
+        scope += f" matching {ctx.deep_match!r}"
     ui.step(SOURCE, f"record detail: opening {total} record(s){scope}")
     started = time.monotonic()
 

@@ -180,6 +180,7 @@ async def _run_sources(
     deep: bool = False,
     deep_objects: tuple[str, ...] = (),
     deep_only: bool = False,
+    deep_match: str = "",
     proxy_override: str | None = None,
     attach: bool = False,
     edge_profile: str = "Default",
@@ -203,6 +204,7 @@ async def _run_sources(
                 deep=deep,
                 deep_objects=deep_objects,
                 deep_only=deep_only,
+                deep_match=deep_match,
             )
             for src in sources:
                 fn = SCRAPERS.get(src)
@@ -266,6 +268,8 @@ def cmd_scrape(args: argparse.Namespace) -> int:
     run_kwargs = {"headless": not args.show}
     if getattr(args, "deep_only", False):
         run_kwargs["deep_only"] = True
+    if getattr(args, "deep_match", None):
+        run_kwargs["deep_match"] = args.deep_match
     if getattr(args, "deep", False):
         run_kwargs["deep"] = True
         if getattr(args, "deep_object", None):
@@ -763,6 +767,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "(e.g. Account,Contact). Default: every object.")
     sp.add_argument("--deep-only", action="store_true",
                     help="skip the list views and resume the record pass straight away")
+    sp.add_argument("--deep-match", default=None,
+                    help="deepen only records whose name contains this (spot-check one record)")
     sp.add_argument("--show", action="store_true", help="run with a visible browser window (debug)")
     sp.add_argument("--proxy", default=None,
                     help="override proxy for this run (or 'direct' to bypass)")

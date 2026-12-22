@@ -55,6 +55,9 @@ class ScrapeContext:
     # resuming a long deep run: the rows are already in the lake, and
     # re-walking 85 Case views first costs half an hour for nothing.
     deep_only: bool = False
+    # Deepen only records whose name contains this (case-insensitive). For
+    # spot-checking one record against Salesforce without a whole pass.
+    deep_match: str = ""
 
 
 class IngestClient:
