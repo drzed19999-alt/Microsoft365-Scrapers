@@ -29,6 +29,7 @@ _UNIT_SECONDS = {
 _WEEKDAY_PREFIX = re.compile(
     r"^(?:mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)[a-z]*\.?,?\s+", re.I
 )
+_WEEKDAYS = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
 _TIME_RE = re.compile(r"\b(\d{1,2}):(\d{2})(?::\d{2})?\s*([AaPp][Mm])?\b")
 
 # strptime patterns tried against the leading date-ish slice, best/most-specific first.
@@ -149,6 +150,14 @@ def to_iso(raw, *, now: datetime | None = None) -> str | None:
 
     # Strip a leading weekday word ("Fri 11/12", "Mon, Dec 8") before absolute parse.
     stripped = _WEEKDAY_PREFIX.sub("", s).strip()
+
+    # A weekday with no date ("Mon", "Mon 3:04 PM"), as mail lists show this
+    # week's items: the most recent such day, today included.
+    wd = re.match(r"^(mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?,?(?:\s|$)", s, re.I)
+    after = s[wd.end():].strip() if wd else ""
+    if wd and (not after or re.fullmatch(r"\d{1,2}:\d{2}(?::\d{2})?\s*(?:[AaPp][Mm])?", after)):
+        back = (now.weekday() - _WEEKDAYS[wd.group(1).lower()]) % 7
+        return _fmt(_combine(now - timedelta(days=back), _parse_time(after) if after else None))
 
     # Time-only ("3:04 PM") → today at that time.
     if re.fullmatch(r"\d{1,2}:\d{2}(?::\d{2})?\s*[AaPp]?[Mm]?", stripped):

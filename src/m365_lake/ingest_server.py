@@ -15,6 +15,7 @@ from pathlib import Path
 from aiohttp import web
 
 from m365_lake.config import INGEST_HOST, INGEST_PORT, paths, save_profile
+from m365_lake import signin
 from m365_lake.dates import to_iso
 from m365_lake.storage import blobs, db
 
@@ -322,6 +323,7 @@ async def session_import(request: web.Request) -> web.Response:
     atype = body.get("account_type")
     if atype in ("work", "personal"):
         save_profile(account_id, account_type=atype)
+    signin.mark_fresh(account_id)   # a new session: what earlier runs found no longer holds
 
     hosts = sorted({str(c["domain"]).lstrip(".") for c in cookies})
     log.info("session bridge: imported %d cookies for %s", len(cookies), account_id)

@@ -11,19 +11,21 @@ failure clearly rather than silently emitting empty rows.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import logging
 import re
+import sqlite3
+import uuid
 from pathlib import Path
 
 from m365_lake import log_ui as ui
 from m365_lake.browser import CookiesExpired, goto_or_fail
 from m365_lake.config import paths, surface_url
+from m365_lake.dates import to_iso
 
 from .base import ScrapeContext, ScrapeReport
 from .outlook_selectors import (
-    ATTACHMENT_DOWNLOAD,
-    ATTACHMENT_ROW,
     FOLDER_NODE,
     FOLDER_SKIP_NAMES,
     MESSAGE_BODY,
@@ -45,16 +47,27 @@ _FOLDER_TITLE_RE = re.compile(
     r"^(?P<name>.+?)(?:\s+-\s+\d+\s+\S+|\s*,\s*\d+\s+(?:items?|unread|éléments?|non\s+lus?))\b",
     re.I,
 )
-# A date-ish token inside a row aria-label: "Fri 11/12", "11/12/2025", "3:04 PM".
+# The date token inside a row aria-label. Older mail shows "Fri 11/12" or
+# "11/12/2025"; today's shows only "3:04 PM", this week's "Mon 3:04 PM" or just
+# "Mon", yesterday's "Yesterday". The FIRST such token after the subject is the
+# date - without the time-only form, today's rows skipped theirs and took a
+# number out of the preview text instead (and the subject ran on into it).
 _DATE_RE = re.compile(
     r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)?\s*\d{1,2}[/\-]\d{1,2}(?:[/\-]\d{2,4})?"
     r"(?:\s+\d{1,2}:\d{2}\s*(?:AM|PM))?\b"
+    r"|\b(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+)?\d{1,2}:\d{2}\s*(?:AM|PM)\b"
+    r"|\bYesterday\b"
+    r"|\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b(?=\s|$)",
+    re.I,
 )
 
 
 async def scrape(ctx: ScrapeContext) -> ScrapeReport:
     report = ScrapeReport(source=SOURCE)
     seen = await ctx.ingest.seen_ids(ctx.account_id, SOURCE) if not ctx.full else set()
+    # Messages an older reader saved are opened again, to fill in what it missed.
+    stale = _saved_by_older_reader(ctx.account_id) & seen
+    seen -= stale
 
     url = surface_url(ctx.account_id, "outlook")
     if not url:
@@ -71,6 +84,9 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
         await page.close()
         return report
 
+    if stale:
+        ui.info(SOURCE, f"{len(stale):,} saved message(s) were read by an older version - "
+                        "opening them again for their sender, recipients, date and attachments")
     ui.info(SOURCE, "waiting for folder tree…")
     await page.wait_for_timeout(4000)
 
@@ -119,10 +135,17 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
                 "raw_meta": {
                     "folder_path": f["path"],
                     "aria_label": msg.get("aria"),
+                    "cc": msg.get("cc") or [],
+                    "opened": msg.get("opened", False),
+                    "files_expected": msg.get("files_expected", False),
+                    "reader": _READER,
                 },
                 "attachments": atts,
             })
-            report.items_new += 1
+            if msg["item_id"] in stale:
+                report.items_updated += 1
+            else:
+                report.items_new += 1
             report.attachments += len(atts)
             report.bytes_downloaded += sum(a.get("byte_size") or 0 for a in atts)
             seen.add(msg["item_id"])
@@ -135,6 +158,32 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
 
     await page.close()
     return report
+
+
+def _saved_by_older_reader(account_id: str) -> set[str]:
+    """Ids of saved messages read before the current reader (read-only, from the lake)."""
+    import json
+    db = paths().db
+    if not db.is_file():
+        return set()
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            rows = con.execute("SELECT item_id, raw_meta_json FROM items WHERE account_id=? AND source=?",
+                               (account_id, SOURCE)).fetchall()
+        finally:
+            con.close()
+    except Exception:
+        return set()
+    out = set()
+    for item_id, meta_json in rows:
+        try:
+            reader = int((json.loads(meta_json or "{}") or {}).get("reader") or 1)
+        except Exception:
+            reader = 1
+        if reader < _READER:
+            out.add(item_id)
+    return out
 
 
 async def _list_folders(page) -> list[dict]:
@@ -369,7 +418,7 @@ async def _collect_messages(page, *, seen, limit, account_id, report):
         for d in batch:
             aria = (d.get("aria") or "").strip()
             real_id = (d.get("id") or "").strip()
-            parsed = _parse_row_aria(aria, _sender_from_inner(d.get("text") or ""))
+            parsed = _parse_row_aria(aria, _sender_from_inner(d.get("text") or ""), d.get("text") or "")
             item_id = _row_item_id(real_id, parsed, aria)
             if item_id in processed:
                 continue
@@ -414,10 +463,13 @@ async def _open_and_read(page, *, item_id, real_id, parsed, aria, account_id) ->
         "sender_name": parsed["sender"],
         "sender_address": None,
         "recipients": [],
+        "cc": [],
         "received_at": parsed["date"],
         "body_text": aria,
         "aria": aria,
         "attachments": [],
+        "opened": False,
+        "files_expected": "has attachments" in (aria or "").lower(),
     }
     # Only a row with a stable server id can be reliably re-located to click.
     if not real_id:
@@ -438,19 +490,35 @@ async def _open_and_read(page, *, item_id, real_id, parsed, aria, account_id) ->
         log.debug("open message %s failed: %s", real_id, e)
         return base
 
+    base["opened"] = True
     body = await _read_body(page, account_id)
     if body:
         base["body_text"] = body
-    addr = await _first_text(page, MESSAGE_SENDER_ADDRESS)
+    pane = await _read_pane(page, base["files_expected"])
+
+    # Sender address, date and recipients: what the pane shows, else the old selectors.
+    addr = pane.get("sender_address") or await _first_text(page, MESSAGE_SENDER_ADDRESS)
     if addr:
         base["sender_address"] = _clean_address(addr)
-    ts = await _first_text(page, MESSAGE_TIMESTAMP)
-    if ts:
-        base["received_at"] = ts  # normalized to ISO by the ingest server
-    recips = await _read_recipients(page)
-    if recips:
-        base["recipients"] = recips
-    base["attachments"] = await _list_attachments(page, account_id)
+    if not base["sender_name"] and pane.get("sender_name"):
+        base["sender_name"] = pane["sender_name"]
+    for ts in [*(pane.get("dates") or []), await _first_text(page, MESSAGE_TIMESTAMP)]:
+        if ts and ts != base["subject"] and to_iso(ts):
+            base["received_at"] = ts       # normalized to ISO by the ingest server
+            break
+    to, cc = pane.get("to") or [], pane.get("cc") or []
+    if to or cc:
+        base["recipients"], base["cc"] = to + [c for c in cc if c not in to], cc
+    else:
+        recips = await _read_recipients(page)
+        if recips:
+            base["recipients"] = recips
+
+    base["attachments"] = await _pane_attachments(page, account_id, pane.get("files") or [])
+    if base["files_expected"] and not base["attachments"]:
+        # The list says this message has files and none were found: keep the
+        # page once, so the attachment tiles can be pinned from it.
+        await _dump_once(page, account_id, "attachments")
     return base
 
 
@@ -556,60 +624,243 @@ def _attachment_filename(label: str) -> str:
     return s.strip()[:255]
 
 
-async def _try_attachment_download(page, att):
-    """Download an attachment's bytes only via an explicit Download control that is
-    already present — never by clicking the tile (which opens a preview/new tab)."""
-    for sel in ATTACHMENT_DOWNLOAD:
+# Bumped when the reader learns to capture more: messages saved by an older
+# reader are opened again on the next run to fill in what it missed.
+#   1 - body text only (sender address, recipients, date and files missed)
+#   2 - sender address, To/Cc, date and attachments, found by what they look like
+_READER = 2
+
+_FILE_EXT = ("pdf|docx?|docm|xlsx?|xlsm|xlsb|pptx?|csv|txt|png|jpe?g|gif|bmp|webp|zip|7z|rar|msg|eml|"
+             "ics|html?|rtf|tiff?|heic|mp4|mov|wav|mp3|m4a|vsdx?|xml|json|one|odt|ods|odp")
+_FILE_RE = re.compile(r'[^\\/:*?"<>|\n]{1,150}\.(?:' + _FILE_EXT + r")\b", re.I)
+_MAX_ATTACHMENT = 150 * 1024 * 1024     # bigger files are recorded by name only
+
+# The open message, read by what things look like rather than by class names,
+# which Outlook changes: an address outside the body is the sender, a "To:" /
+# "Cc:" label heads the recipients, a full date is the timestamp, and a button
+# or list entry whose label is a file name is an attachment tile. Tiles (and
+# each tile's own menu button) are marked so Python can click exactly them.
+_PANE_JS = r"""(expectFiles) => {
+  const SKIP = "[role='tree'], [role='banner'], [aria-label*='Message list' i], " +
+               "div[role='option'][data-convid], div[role='option'][data-itemid]";
+  const BODY = "[aria-label='Message body' i], div[id^='UniqueMessageBody']";
+  const EMAIL = /[\w.+'-]+@[\w-]+(?:\.[\w-]+)+/;
+  const FILE = new RegExp('[^\\\\/:*?"<>|\\n]{1,150}\\.(?:__EXT__)\\b', 'i');
+  const DATE_FULL = /\b\d{1,2}\/\d{1,2}\/\d{2,4}\b|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}\b/i;
+  const DATE_ANY = /\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\b.*\d|\b\d{1,2}:\d{2}\s*(?:AM|PM)\b|^(?:Today|Yesterday)\b/i;
+  const LABEL = /^(To|Cc|Bcc)\s*:?$/i;
+  const cut = (s, n) => (s || '').replace(/\s+/g, ' ').trim().slice(0, n);
+  const own = e => cut(Array.from(e.childNodes).filter(n => n.nodeType === 3).map(n => n.textContent).join(' '), 300);
+  const skip = e => !!e.closest(SKIP);
+  const inBody = e => !!e.closest(BODY);
+  const visible = e => e.getClientRects().length > 0;
+  document.querySelectorAll('[data-ol-tile], [data-ol-menu]').forEach(e => {
+    e.removeAttribute('data-ol-tile'); e.removeAttribute('data-ol-menu'); });
+
+  // The message's own box: the nearest ancestor of its body that also holds an
+  // address or a To label - the header, recipients and files sit in there.
+  const body = Array.from(document.querySelectorAll(BODY)).find(b => !skip(b) && visible(b)) || null;
+  const headerish = e => !inBody(e) &&
+    (EMAIL.test(own(e) + ' ' + (e.getAttribute('title') || '')) || LABEL.test(own(e)));
+  let box = null;
+  if (body) {
+    let p = body.parentElement;
+    for (let i = 0; p && p !== document.body && i < 15; i++, p = p.parentElement) {
+      if (Array.from(p.querySelectorAll('*')).some(headerish)) { box = p; break; }
+    }
+  }
+  const root = box || document.querySelector("[role='main']") || document.body;
+  const els = Array.from(root.querySelectorAll('*')).filter(e => !skip(e) && !inBody(e) && visible(e));
+
+  // To / Cc: a label, and the people in the row it heads.
+  const out = {to: [], cc: []};
+  const rows = [];
+  for (const e of els) {
+    const t = own(e), a = e.getAttribute('aria-label') || '';
+    let kind = null, row = null;
+    if (LABEL.test(t)) {
+      kind = t.replace(/[:\s]/g, '').toLowerCase();
+      row = e.parentElement;
+      for (let i = 0; row && i < 3 && !cut(row.innerText, 400).replace(/^(To|Cc|Bcc)\s*:?\s*/i, ''); i++)
+        row = row.parentElement;
+    } else if (/^(To|Cc|Bcc)\b/i.test(a) && cut(e.innerText, 400)) {
+      kind = a.match(/^(To|Cc|Bcc)/i)[1].toLowerCase(); row = e;
+    }
+    if (!kind || !row || rows.includes(row)) continue;
+    rows.push(row);
+    const names = [];
+    const parts = Array.from(row.querySelectorAll("button, [role='button'], a, span[title]"))
+      .filter(x => !LABEL.test(cut(x.innerText, 20)));
+    const leaves = parts.filter(x => !parts.some(y => y !== x && x.contains(y) && cut(y.innerText, 120)));
+    for (const x of leaves) {
+      const name = cut(x.innerText, 120).replace(/[;,]\s*$/, '');
+      const m = ((x.getAttribute('title') || '') + ' ' + (x.getAttribute('aria-label') || '') + ' ' + name).match(EMAIL);
+      const who = name && m && !name.includes(m[0]) ? `${name} <${m[0]}>` : (name || (m ? m[0] : ''));
+      if (who && !LABEL.test(who) && !names.includes(who)) names.push(who);
+    }
+    if (!names.length)
+      for (const piece of (row.innerText || '').replace(/^\s*(To|Cc|Bcc)\s*:?\s*/i, '').split(/[;\n]/)) {
+        const who = cut(piece, 120);
+        if (who && !LABEL.test(who) && !names.includes(who)) names.push(who);
+      }
+    out[kind === 'to' ? 'to' : 'cc'].push(...names);
+  }
+
+  // Sender: the first address in the header that is not a recipient's.
+  let sender_address = '', sender_name = '';
+  for (const e of els) {
+    if (rows.some(r => r.contains(e))) continue;
+    const m = (own(e) + ' ' + (e.getAttribute('title') || '') + ' ' + (e.getAttribute('aria-label') || '')).match(EMAIL);
+    if (!m) continue;
+    sender_address = m[0];
+    const holder = e.closest("button, [role='button']") || e.parentElement;
+    sender_name = cut((holder ? holder.innerText : '').replace(m[0], '').replace(/[<>]/g, ''), 120);
+    break;
+  }
+
+  // Dates, best first: a full date in a title, then in text, then a short one.
+  const dates = [];
+  const add = t => { t = cut(t, 80); if (t && !dates.includes(t)) dates.push(t); };
+  for (const e of els) { const t = e.getAttribute('title') || ''; if (t.length < 80 && DATE_FULL.test(t)) add(t); }
+  for (const e of els) { const t = own(e); if (t.length < 80 && DATE_FULL.test(t)) add(t); }
+  for (const e of els) { const t = own(e); if (t.length < 60 && DATE_ANY.test(t)) add(t); }
+
+  // Attachment tiles: a button / list entry whose label is a file name.
+  const tiles = [], files = [];
+  const isMenu = (b, tile) => b !== tile &&
+    (b.getAttribute('aria-haspopup') || /more|action|option/i.test(b.getAttribute('aria-label') || ''));
+  const scan = scope => {
+    for (const e of Array.from(scope.querySelectorAll('*'))) {
+      if (files.length >= 30) break;
+      if (skip(e) || inBody(e) || !visible(e)) continue;
+      const hay = e.getAttribute('aria-label') || e.getAttribute('title') || own(e);
+      if (!hay || !FILE.test(hay)) continue;
+      const tile = e.closest("[role='option'], [role='listitem'], [role='button'], button");
+      if (!tile || skip(tile) || tiles.some(t => t === tile || t.contains(tile) || tile.contains(t))) continue;
+      const idx = tiles.length;
+      tiles.push(tile);
+      tile.setAttribute('data-ol-tile', String(idx));
+      let menu = Array.from(tile.querySelectorAll("button, [role='button']")).find(b => isMenu(b, tile));
+      if (!menu) {          // a chevron right beside the tile, not another file's
+        const sib = tile.nextElementSibling;
+        const b = sib && (sib.matches("button, [role='button']") ? sib : sib.querySelector("button, [role='button']"));
+        if (b && isMenu(b, tile) && !FILE.test(sib.innerText || '')) menu = b;
+      }
+      if (menu) menu.setAttribute('data-ol-menu', String(idx));
+      const lines = (tile.innerText || '').split('\n').map(x => cut(x, 200)).filter(Boolean);
+      files.push({idx, label: cut(hay, 300), lines});
+    }
+  };
+  scan(root);
+  if (!files.length && expectFiles && root !== document.body) scan(document.body);
+
+  return {found_body: !!body, found_box: !!box, sender_address, sender_name,
+          to: out.to, cc: out.cc, dates, files};
+}""".replace("__EXT__", _FILE_EXT)
+
+# The open menu's "Download" item, marked for a click; true when there is one.
+_MENU_DOWNLOAD_JS = r"""() => {
+  document.querySelectorAll('[data-ol-dl]').forEach(e => e.removeAttribute('data-ol-dl'));
+  const items = Array.from(document.querySelectorAll(
+      "[role='menuitem'], [role='menuitemradio'], [role='menuitemcheckbox']"))
+    .filter(e => e.getClientRects().length);
+  const dl = items.find(e => /^download$/i.test((e.innerText || e.getAttribute('aria-label') || '').trim()));
+  if (dl) dl.setAttribute('data-ol-dl', '1');
+  return !!dl;
+}"""
+
+
+def _tile_file_name(f: dict) -> str:
+    """The file's name from its tile: a line that is just a name, else its label."""
+    for line in f.get("lines") or []:
+        if _FILE_RE.fullmatch(line.strip()):
+            return line.strip()[:255]
+    label = _attachment_filename(f.get("label") or "")
+    m = _FILE_RE.search(label)
+    return (m.group(0).strip() if m else label)[:255]
+
+
+async def _download_tile(page, idx: int):
+    """Download one attachment through its own menu (or a right-click on it).
+
+    Only that tile's menu is used, so the file that comes down is the one the
+    tile names - never whichever Download button happens to be first on the page.
+    """
+    tile = page.locator(f'[data-ol-tile="{idx}"]').first
+    menu = page.locator(f'[data-ol-menu="{idx}"]').first
+    openers = []
+    if await menu.count():
+        openers.append(lambda: menu.click(timeout=3000))
+    openers.append(lambda: tile.click(button="right", timeout=3000))
+    for open_menu in openers:
+        with contextlib.suppress(Exception):
+            await tile.hover(timeout=1500)
         try:
-            btn = page.locator(sel).first
-            if await btn.count() == 0:
-                continue
-            async with page.expect_download(timeout=12_000) as di:
-                await btn.dispatch_event("click")
-            return await di.value
+            await open_menu()
         except Exception:
             continue
+        await page.wait_for_timeout(700)
+        try:
+            has = await page.evaluate(_MENU_DOWNLOAD_JS)
+        except Exception:
+            has = False
+        if has:
+            try:
+                async with page.expect_download(timeout=30_000) as di:
+                    await page.locator('[data-ol-dl="1"]').first.click(timeout=3000)
+                return await di.value
+            except Exception as e:
+                log.debug("attachment %d: Download gave no file: %s", idx, e)
+        with contextlib.suppress(Exception):
+            await page.keyboard.press("Escape")
+            await page.wait_for_timeout(300)
+    # Last: a Download button inside this very tile.
+    try:
+        btn = tile.locator("button[aria-label^='Download' i], [role='button'][aria-label^='Download' i]").first
+        if await btn.count():
+            async with page.expect_download(timeout=30_000) as di:
+                await btn.click(timeout=3000)
+            return await di.value
+    except Exception:
+        pass
     return None
 
 
-async def _list_attachments(page, account_id, *, cap: int = 20) -> list[dict]:
-    """Capture attachment filenames (metadata); download bytes when a plain
-    Download control is exposed. Metadata-only entries still record the file."""
-    rows = []
-    for sel in ATTACHMENT_ROW:
-        try:
-            found = await page.locator(sel).all()
-        except Exception:
-            found = []
-        if found:
-            rows = found
-            break
+async def _pane_attachments(page, account_id: str, files: list[dict]) -> list[dict]:
     out: list[dict] = []
-    for att in rows[:cap]:
-        try:
-            label = (await att.get_attribute("aria-label") or "").strip()
-        except Exception:
-            label = ""
-        fn = _attachment_filename(label)
-        if not fn:
+    for f in files[:20]:
+        name = _tile_file_name(f)
+        if not name:
             continue
-        payload: dict = {"filename": fn}
-        dl = await _try_attachment_download(page, att)
+        payload: dict = {"filename": name}
+        dl = await _download_tile(page, f["idx"])
         if dl is not None:
+            got = dl.suggested_filename or name
+            target = paths().downloads(account_id) / f"{uuid.uuid4().hex[:8]}-{got}"
             try:
-                target = paths().downloads(account_id) / (dl.suggested_filename or fn)
                 await dl.save_as(str(target))
-                raw = Path(target).read_bytes()
-                if raw:
-                    payload = {
-                        "filename": dl.suggested_filename or fn,
-                        "byte_size": len(raw),
-                        "data_b64": base64.b64encode(raw).decode("ascii"),
-                    }
+                size = target.stat().st_size
+                if 0 < size <= _MAX_ATTACHMENT:
+                    raw = target.read_bytes()
+                    payload = {"filename": got, "byte_size": len(raw),
+                               "data_b64": base64.b64encode(raw).decode("ascii")}
+                elif size:
+                    payload["byte_size"] = size          # too big to keep: name and size only
             except Exception as e:
                 log.debug("attachment save failed: %s", e)
+            finally:
+                with contextlib.suppress(Exception):
+                    target.unlink()                       # the bytes live in the blob store now
         out.append(payload)
     return out
+
+
+async def _read_pane(page, expect_files: bool) -> dict:
+    try:
+        return await page.evaluate(_PANE_JS, expect_files)
+    except Exception as e:
+        log.debug("reading pane read failed: %s", e)
+        return {}
 
 
 _dumped_tags: set[str] = set()
@@ -650,7 +901,7 @@ def _sender_from_inner(inner: str) -> str:
     return ""
 
 
-def _parse_row_aria(aria: str, sender_hint: str = "") -> dict:
+def _parse_row_aria(aria: str, sender_hint: str = "", row_text: str = "") -> dict:
     """Split a row aria-label into sender / subject / date.
 
     The aria-label reads "<sender> <subject…> <date> <preview…>". The sender is
@@ -671,6 +922,16 @@ def _parse_row_aria(aria: str, sender_hint: str = "") -> dict:
     m = _DATE_RE.search(rest)
     date = m.group(0).strip() if m else ""
     subject = (rest[: m.start()].strip() if m else rest).strip()
+    # A subject holding a time or date of its own ("Moved to 3:00 PM") was cut
+    # short above. The row's visible text has the subject on a line of its own:
+    # a longer line that the aria-label also starts with is the whole subject.
+    for line in (row_text or "").split("\n"):
+        line = line.strip()
+        if len(line) > len(subject) and line.lower() != sender.lower() and rest.startswith(line) \
+                and line.startswith(subject):
+            subject = line
+            m = _DATE_RE.search(rest, len(line))
+            date = m.group(0).strip() if m else ""
     if not subject:
         subject = rest[:120].strip() or (aria[:120] if aria else "(no subject)")
     subject = subject[:200]

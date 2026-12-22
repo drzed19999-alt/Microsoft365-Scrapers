@@ -44,6 +44,7 @@ urllib.request.install_opener(
 )
 
 from m365_lake import log_ui as ui
+from m365_lake import signin
 from m365_lake.browser import (
     AttachedSession,
     BrowserSession,
@@ -64,8 +65,10 @@ from m365_lake.config import (
     mask_proxy,
     paths,
     resolve_proxy,
+    salesforce_landings,
     save_machine_proxy,
     save_profile,
+    surface_url,
 )
 from m365_lake.scrapers import IngestClient, ScrapeContext, ScrapeReport
 from m365_lake.scrapers import calendar as s_calendar
@@ -168,6 +171,7 @@ def cmd_login(args: argparse.Namespace) -> int:
     except PlaywrightMissing as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
+    signin.mark_fresh(account_id)
     print(f"ok: storage state saved for {account_id} ({display}, {atype})")
     return 0
 
@@ -213,18 +217,35 @@ async def _run_sources(
                 deep_follow=deep_follow,
                 on_progress=on_progress,
             )
+            out_of: set[str] = set()       # services that signed this account out
             for src in sources:
                 if on_source is not None:
                     on_source(src, reports)
+                service = signin.service_of(src)
+                if service in out_of:
+                    # Every app behind the same sign-in would land on the same
+                    # sign-in page: say so once and skip the rest.
+                    reports.append(ScrapeReport(source=src, errors=[f"skipped: signed out of {service}"]))
+                    continue
                 fn = SCRAPERS.get(src)
                 if fn is None:
                     reports.append(ScrapeReport(source=src, errors=[f"unknown source: {src}"]))
                     continue
                 try:
-                    reports.append(await fn(ctx))
+                    rep = await fn(ctx)
                 except Exception as e:
                     log.exception("scrape %s failed", src)
-                    reports.append(ScrapeReport(source=src, errors=[repr(e)]))
+                    rep = ScrapeReport(source=src, errors=[repr(e)])
+                reports.append(rep)
+                read_any = (rep.items_new + rep.items_updated + rep.items_skipped) > 0
+                if signin.note_report(account_id, src, rep.errors, read_any):
+                    out_of.add(service)
+                    who = "Microsoft" if service == "microsoft" else "Salesforce"
+                    rest = [s for s in sources if signin.service_of(s) == service and s != src]
+                    ui.err(src, f"{who} has signed '{account_id}' out"
+                                + (f" - skipping the other {len(rest)} app(s) behind it" if rest else ""))
+                    ui.err(src, "sign in again (the Edge extension's Send, or menu 1), "
+                                "then the menu's carry-on option picks up where this stopped")
     except PlaywrightMissing as e:
         reports.append(ScrapeReport(source="browser", errors=[str(e)]))
     except CookiesExpired as e:
@@ -391,6 +412,19 @@ def _ms_count(account_id: str) -> int:
         return 0
 
 
+def _signin_state(account_id: str, has_state: bool) -> str:
+    """"logged in" only while no run has since been sent to the sign-in page."""
+    P, FG = ui.paint, ui.FG
+    if not has_state:
+        return P("○ not logged in", FG["red"])
+    out = signin.signed_out(account_id)
+    if not out:
+        return P("● logged in", FG["green"])
+    who = " and ".join("Microsoft" if s == "microsoft" else "Salesforce" for s in signin.SERVICES if s in out)
+    when = min(v.get("at") or "" for v in out.values())
+    return P(f"○ signed out of {who}", FG["red"]) + P(f" at {_hhmm(when)} · sign in again (1)", ui.DIM)
+
+
 def _job_status(account_id: str, job: str) -> str | None:
     """One line for the menu: how this job's window is doing, or how it ended."""
     run = _read_run(account_id, job)
@@ -420,6 +454,10 @@ def _job_status(account_id: str, job: str) -> str | None:
                 f" · since {_hhmm(run.get('started'))}{prog}", D)
         return P(f"○ {label} stopped before finishing", FG["yellow"]) + P(
             f" (window closed?) · started {_hhmm(run.get('started'))}{prog} · {again}", D)
+    out = signin.signed_out(account_id).get("salesforce" if job == "salesforce" else "microsoft")
+    if status == "finished" and out and (out.get("at") or "") >= (run.get("started") or ""):
+        return P(f"○ {label} stopped: signed out", FG["red"]) + P(
+            f" at {_hhmm(out.get('at'))}{prog} · sign in again (1), then {again}", D)
     if status == "finished":
         res = run.get("result") or {}
         bad = res.get("errors", 0)
@@ -698,6 +736,185 @@ def cmd_reset(args: argparse.Namespace) -> int:
     return 0
 
 
+class _Tee:
+    """Print to the console and keep a plain-text copy (colours stripped)."""
+
+    _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+    def __init__(self, console, fh):
+        self.console, self.fh = console, fh
+
+    def write(self, text):
+        self.console.write(text)
+        with contextlib.suppress(Exception):
+            self.fh.write(self._ANSI.sub("", text))
+        return len(text)
+
+    def flush(self):
+        self.console.flush()
+        with contextlib.suppress(Exception):
+            self.fh.flush()
+
+    def isatty(self):
+        return self.console.isatty()
+
+    def __getattr__(self, name):
+        return getattr(self.console, name)
+
+
+def _check_ten(account_id: str, n: int) -> bool:
+    """What the last n Outlook messages saved hold. True when it looks complete."""
+    import sqlite3
+    con = sqlite3.connect(f"file:{paths().db}?mode=ro", uri=True)
+    try:
+        items = con.execute(
+            "SELECT item_id, subject, sender_address, recipients_json, received_at, raw_meta_json "
+            "FROM items WHERE account_id=? AND source='outlook' ORDER BY scraped_at DESC LIMIT ?",
+            (account_id, n)).fetchall()
+        files = {}
+        for iid, size, sha in con.execute(
+                "SELECT item_id, byte_size, blob_sha256 FROM attachments WHERE account_id=? "
+                "AND source='outlook'", (account_id,)):
+            files.setdefault(iid, []).append((size or 0, sha))
+    finally:
+        con.close()
+    if not items:
+        print("  no messages were saved - nothing to judge")
+        return False
+    total = len(items)
+    metas = [json.loads(m or "{}") for *_r, m in items]
+    opened = sum(1 for m in metas if m.get("opened"))
+    sender = sum(1 for it in items if it[2])
+    recips = sum(1 for it in items if json.loads(it[3] or "[]"))
+    dated = sum(1 for it in items if it[4])
+    expect = [it for it, m in zip(items, metas) if m.get("files_expected")]
+    with_bytes = [it for it in expect if any(sha for _s, sha in files.get(it[0], []))]
+    names_only = sum(1 for it in items for _s, sha in files.get(it[0], []) if not sha)
+    n_files = sum(1 for it in items for _s, sha in files.get(it[0], []) if sha)
+    mb = sum(s for it in items for s, sha in files.get(it[0], []) if sha) / 1048576
+
+    def row(label, got, of=total):
+        print(f"  {label:<16}{got} of {of}")
+    row("opened", opened)
+    row("sender address", sender)
+    row("recipients", recips)
+    row("date", dated)
+    if expect:
+        print(f"  {'attachments':<16}{len(with_bytes)} of {len(expect)} emails marked \"has attachments\" "
+              f"got their files ({n_files} file(s), {mb:.1f} MB); {names_only} saved by name only")
+    else:
+        print(f"  {'attachments':<16}none of these {total} had attachments - see the download try above")
+    for it, m in zip(items, metas):
+        if not (it[2] and it[4]) or (m.get("files_expected") and it not in with_bytes):
+            print(f"    e.g. missing something: {(it[1] or '')[:70]!r}")
+            break
+    ok = (opened >= 0.8 * total and sender >= 0.8 * total and dated >= 0.9 * total
+          and recips >= 0.7 * total and len(with_bytes) == len(expect))
+    return ok
+
+
+async def _check(account_id: str) -> int:
+    from m365_lake.browser import BrowserSession, CookiesExpired, goto_or_fail
+    from m365_lake.diag import ms_check, outlook_pane
+    from m365_lake.scrapers.salesforce import _looks_like_login
+
+    verdict: list[str] = []
+    ui.banner(f"Check after signing in - {account_id}")
+    print("\n=== 1. SIGN-IN ===")
+    ms_ok = False
+    async with BrowserSession(account_id, headless=True) as bs:
+        page = await bs.new_page()
+        try:
+            await goto_or_fail(page, surface_url(account_id, "outlook"))
+            ms_ok = True
+            signin.mark_ok(account_id, "microsoft")
+            print("  Microsoft: signed in")
+        except CookiesExpired:
+            signin.mark_signed_out(account_id, "microsoft", "check")
+            print("  Microsoft: SIGNED OUT - sign in again (the Edge extension's Send), then run this again")
+            verdict.append("Microsoft is signed out")
+        landings = salesforce_landings(account_id)
+        if landings:
+            sf = await bs.new_page()
+            try:
+                await sf.goto(landings[0], wait_until="domcontentloaded", timeout=60_000)
+                await sf.wait_for_timeout(6000)
+                if _looks_like_login(sf.url):
+                    signin.mark_signed_out(account_id, "salesforce", "check")
+                    print("  Salesforce: SIGNED OUT - open it from the Microsoft app launcher, then Send again")
+                    verdict.append("Salesforce is signed out")
+                else:
+                    signin.mark_ok(account_id, "salesforce")
+                    print("  Salesforce: signed in")
+            except Exception as e:
+                print(f"  Salesforce: could not open ({str(e).splitlines()[0][:80]})")
+        else:
+            print("  Salesforce: no Salesforce session in this login (fine if you do not use it)")
+
+        if ms_ok:
+            print("\n=== 2. OUTLOOK READING PANE (one message with attachments) ===")
+            await page.wait_for_timeout(8000)
+            try:
+                await outlook_pane.probe(page, account_id, "")
+            except Exception as e:
+                print(f"  the probe stopped: {e!r}")
+            out = paths().logs / f"{account_id}-outlook-pane.html"
+            with contextlib.suppress(Exception):
+                out.write_text(await page.content(), encoding="utf-8", errors="replace")
+                print(f"\n  page saved: {out}")
+    if not ms_ok:
+        print("\nNOT READY: " + "; ".join(verdict))
+        return 1
+
+    print("\n=== 3. TEN EMAILS, READ THE WAY THE FULL RUN READS THEM ===")
+    _ensure_server_running()
+    reports = await _run_sources(account_id, _load_display_name(account_id), ["outlook"],
+                                 10, False, True)
+    got = sum(r.items_new + r.items_updated for r in reports)
+    for r in reports:
+        for e in r.errors[:3]:
+            print(f"  error: {e[:160]}")
+    print(f"  saved: {got}")
+    ten_ok = _check_ten(account_id, got) if got else False
+    if not ten_ok:
+        verdict.append("Outlook is not capturing everything yet")
+
+    print("\n=== 4. WHAT THE LAKE HOLDS ===")
+    with contextlib.suppress(Exception):
+        ms_check.main(account_id)
+
+    print()
+    if verdict:
+        print("NOT READY: " + "; ".join(verdict) + " - paste this whole output")
+        return 1
+    print("READY: signed in, and Outlook saves sender, recipients, date and attachments. "
+          "Start the full run (menu 4).")
+    return 0
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    """After signing in: is everything captured? Sign-in, one real message, ten emails."""
+    account_id = _slug(args.company)
+    if not paths().storage_state(account_id).is_file():
+        ui.err("check", f"'{account_id}' has no login yet - sign in first (menu 1)")
+        return 2
+    if _live_run(account_id, "microsoft"):
+        ui.err("check", "the Microsoft apps are running in a window of their own - "
+                        "let them finish or close that window first")
+        return 3
+    out = paths().logs / f"check-{account_id}.txt"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    console = sys.stdout
+    with open(out, "w", encoding="utf-8") as fh:
+        sys.stdout = _Tee(console, fh)
+        try:
+            rc = asyncio.run(_check(account_id))
+        finally:
+            sys.stdout = console
+    print(f"\nThe whole output is also saved in: {out}")
+    return rc
+
+
 def cmd_logout(args: argparse.Namespace) -> int:
     """Delete saved Microsoft login cookies (and optionally wipe all scraped data)."""
     root = paths().root
@@ -729,18 +946,12 @@ def cmd_logout(args: argparse.Namespace) -> int:
         ui.info("logout", f"no saved login cookies found for '{account_id}'")
 
     if args.wipe:
-        if _server_alive():
-            try:
-                req = urllib.request.Request(
-                    INGEST_URL + "/reset",
-                    data=json.dumps({"account_id": account_id}).encode(),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=10) as resp:
-                    resp.read()
-            except Exception:
-                pass
+        # The data goes through the server, started if need be - without it the
+        # rows stayed behind while this still said "wiped".
+        rc = cmd_reset(argparse.Namespace(company=account_id, yes=True))
+        if rc != 0:
+            ui.err("logout", f"logged out, but the scraped data for '{account_id}' was NOT deleted")
+            return rc
         prof_dir = paths().profile(account_id)
         if prof_dir.is_dir():
             shutil.rmtree(prof_dir, ignore_errors=True)
@@ -869,8 +1080,12 @@ def _ask_company(profiles: list[tuple[str, str, bool]], *, allow_new: bool) -> s
     if profiles:
         print("  " + ui.paint("Configured accounts:", ui.DIM))
         for idx, (aid, atype, has_state) in enumerate(profiles, 1):
-            status = (ui.paint("logged in", ui.FG["green"]) if has_state
-                      else ui.paint("no login yet", ui.FG["red"]))
+            if not has_state:
+                status = ui.paint("no login yet", ui.FG["red"])
+            elif signin.signed_out(aid):
+                status = ui.paint("signed out - sign in again", ui.FG["red"])
+            else:
+                status = ui.paint("logged in", ui.FG["green"])
             num = ui.paint(str(idx), ui.GOLD, ui.BOLD)
             print(f"    {num}) {ui.paint(aid, ui.BOLD)} {ui.paint(atype, ui.FG['yellow'])} · {status}")
 
@@ -946,7 +1161,7 @@ def _render_menu(profiles: list[tuple[str, str, bool]], stats: dict) -> None:
         print(f"  {P('Accounts', D)}")
         for aid, atype, logged in profiles:
             count, last = stats.get(aid, (0, None))
-            state = P("● logged in", FG["green"]) if logged else P("○ not logged in", FG["red"])
+            state = _signin_state(aid, logged)
             meta = P(f"{count} items · {_ago(last)}", D)
             print(f"    {P(aid, FG['white'], B)}  {P(atype, FG['yellow'])}  {state}  {meta}")
             for job in JOBS:
@@ -972,6 +1187,7 @@ def _render_menu(profiles: list[tuple[str, str, bool]], stats: dict) -> None:
     opt("4", "Microsoft apps, carry on", "own window · skips what is saved, gets the rest and new")
     opt("5", "Single app…", "own window")
     opt("s", "Salesforce", "own window · runs beside the Microsoft apps")
+    opt("c", "Check after signing in", "sign-in, one real email, ten emails · before a full run")
     grp("DATA & SETTINGS")
     opt("6", "Open viewer in browser")
     opt("7", "Proxy", "set / check exit IP / clear")
@@ -1057,8 +1273,15 @@ def _menu_action(choice: str, profiles: list[tuple[str, str, bool]]) -> None:
             if company and company in busy:
                 ui.warn("menu", f"{' and '.join(_busy(company))} running in a window of its own "
                                 f"for '{company}' - let it finish or close that window first")
+            elif company and sub == "b":
+                print(f"  Logs '{company}' out and deletes everything scraped for it. This cannot be undone.")
+                confirm = input("  Type " + ui.paint("DELETE", ui.FG["red"], ui.BOLD) + " to confirm: ").strip()
+                if confirm == "DELETE":
+                    main(["logout", company, "--wipe"])
+                else:
+                    ui.info("menu", "nothing deleted")
             elif company:
-                main(["logout", company] + (["--wipe"] if sub == "b" else []))
+                main(["logout", company])
         elif sub == "c" and busy:
             ui.warn("menu", "a scrape is running in a window of its own - "
                             "let it finish or close that window first")
@@ -1140,8 +1363,16 @@ def _menu_action(choice: str, profiles: list[tuple[str, str, bool]]) -> None:
         else:
             ui.info("menu", "nothing deleted")
 
+    elif choice == "c":
+        if not profiles:
+            ui.warn("menu", "no account yet — use option 1 or 2 to sign in first")
+            return
+        company = _ask_company(profiles, allow_new=False)
+        if company:
+            main(["check", company])
+
     else:
-        ui.warn("menu", "pick a number from 0 to 9, or s")
+        ui.warn("menu", "pick a number from 0 to 9, s or c")
 
 
 _BUILTIN_INPUT = builtins.input
@@ -1211,7 +1442,7 @@ def cmd_menu(args: argparse.Namespace) -> int:
             running = any(_busy(aid) for aid, _t, _l in profiles)
             watch = (lambda: [_job_status(aid, job) for aid, _t, _l in profiles for job in JOBS]) \
                 if running else None
-            choice = _read_choice("\n  " + ui.paint("❯", ui.GOLD, ui.BOLD) + " Select [0-9, s]"
+            choice = _read_choice("\n  " + ui.paint("❯", ui.GOLD, ui.BOLD) + " Select [0-9, s, c]"
                                   + ui.paint("  (updates by itself while a window runs)"
                                              if running else "", ui.DIM) + ": ", watch)
         except (EOFError, KeyboardInterrupt):
@@ -1329,6 +1560,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("company")
     sp.add_argument("--yes", action="store_true", help="confirm the deletion")
     sp.set_defaults(func=cmd_reset)
+
+    sp = sub.add_parser("check", help="after signing in: is everything captured? (sign-in, one message, ten emails)")
+    sp.add_argument("company")
+    sp.set_defaults(func=cmd_check)
 
     sp = sub.add_parser("logout", help="clear saved Microsoft login cookies (and optionally wipe data)")
     sp.add_argument("company", nargs="?", default=None, help="company label (omit with --all)")
