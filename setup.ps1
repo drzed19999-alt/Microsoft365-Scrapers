@@ -70,11 +70,32 @@ if ($needVenv) {
 $vpy = ".\.venv\Scripts\python.exe"
 
 # --- 3. install the package + browser -------------------------------------
+# pip, like all of Python, goes through the proxy set in Windows' Internet
+# Options. On some boxes that proxy wants a password and refuses (407), while
+# curl.exe - which brought this project here - ignores it and connects direct.
+# So when pip fails, it tries again the same way: NO_PROXY=* makes Python skip
+# every proxy, for this one command only.
+function Invoke-Pip([string[]]$PipArgs) {
+    & $vpy -m pip @PipArgs --retries 1 | Out-Host
+    if ($LASTEXITCODE -eq 0) { return $true }
+    Write-Host "    PyPI refused through the Windows proxy - trying a direct connection" -ForegroundColor Yellow
+    $prev = $env:NO_PROXY
+    $env:NO_PROXY = '*'
+    try { & $vpy -m pip @PipArgs | Out-Host } finally { $env:NO_PROXY = $prev }
+    return ($LASTEXITCODE -eq 0)
+}
+
 Write-Step "Upgrading pip"
-& $vpy -m pip install --upgrade pip --quiet
+$null = Invoke-Pip @('install', '--upgrade', 'pip', '--quiet')   # an old pip still works
 
 Write-Step "Installing m365-lake (editable)"
-if ($Dev) { & $vpy -m pip install -e ".[dev]" } else { & $vpy -m pip install -e "." }
+$target = if ($Dev) { '.[dev]' } else { '.' }
+if (-not (Invoke-Pip @('install', '-e', $target))) {
+    Write-Host "`nSetup stopped: the packages could not be installed (see the pip errors above)." -ForegroundColor Red
+    Write-Host "PyPI was not reachable, neither through the Windows proxy nor directly." -ForegroundColor Red
+    Write-Host "Fix the connection, then run this again - it is safe to re-run." -ForegroundColor Red
+    exit 1
+}
 
 Write-Step "Browser: Microsoft Edge (preinstalled) is used by default"
 Write-Host "    installing bundled Chromium as a fallback (non-fatal if it fails)" -ForegroundColor Gray
@@ -130,7 +151,7 @@ Write-Host @"
 
 Next steps:
 
-  Easiest — just double-click  M365-Scraper.bat  on your Desktop!
+  Easiest - just double-click  M365-Scraper.bat  on your Desktop!
   (Or double-click  run.bat  inside this folder.)
 
   Or via CLI inside this folder:

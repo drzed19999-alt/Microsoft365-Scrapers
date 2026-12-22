@@ -75,15 +75,24 @@ if (Test-Path $vpy) {
     Write-Step 'Refreshing dependencies (optional - code is already live)'
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'   # pip stderr must not terminate the script
-    & $vpy -m pip install -e . --quiet 2>&1 | Out-Null
+    & $vpy -m pip install -e . --quiet --retries 1 2>&1 | Out-Null
     $pipCode = $LASTEXITCODE
+    if ($pipCode -ne 0) {
+        # The Windows proxy may refuse pip (407) while a direct connection - the
+        # one curl.exe used above - works: NO_PROXY=* makes Python skip it.
+        $prevNoProxy = $env:NO_PROXY
+        $env:NO_PROXY = '*'
+        & $vpy -m pip install -e . --quiet 2>&1 | Out-Null
+        $pipCode = $LASTEXITCODE
+        $env:NO_PROXY = $prevNoProxy
+    }
     # Microsoft Edge (preinstalled) is the default browser now, so a Chromium
     # refresh is only a fallback - also best-effort.
     & $vpy -m playwright install chromium 2>&1 | Out-Null
     $ErrorActionPreference = $prevEAP
     $global:LASTEXITCODE = 0
     if ($pipCode -ne 0) {
-        Write-Host '    dependency sync skipped (PyPI unreachable); code is still updated.' -ForegroundColor Yellow
+        Write-Host '    dependency sync skipped (PyPI unreachable, via the proxy or direct); code is still updated.' -ForegroundColor Yellow
     }
 } else {
     Write-Step 'No .venv found - running full setup'
