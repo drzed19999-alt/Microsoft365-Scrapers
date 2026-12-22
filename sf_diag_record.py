@@ -13,11 +13,13 @@ Run on the box:
 from __future__ import annotations
 
 import asyncio
+import json
+import sqlite3
 import sys
 
 from m365_lake.browser import BrowserSession
 from m365_lake.config import paths, salesforce_landings
-from m365_lake.scrapers.salesforce import _DQA_JS, _TABLE_JS, _wait_for_rows
+from m365_lake.scrapers.salesforce import _DQA_JS, _looks_like_login
 
 ACCOUNT = "biodesix"
 
@@ -100,6 +102,37 @@ CANDIDATES = [
 ]
 
 
+def _pick_record(arg: str | None) -> tuple[str, str] | None:
+    """Take an Account record from the lake, or use the url passed on argv."""
+    if arg:
+        return ("(from argv)", arg)
+    db = paths().db
+    if not db.is_file():
+        return None
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        rows = con.execute(
+            "SELECT item_id, subject, folder_id, raw_meta_json FROM items "
+            "WHERE account_id=? AND source='salesforce' LIMIT 400",
+            (ACCOUNT,),
+        ).fetchall()
+    finally:
+        con.close()
+    best = None
+    for item_id, subject, folder_id, meta_json in rows:
+        try:
+            meta = json.loads(meta_json or "{}")
+        except Exception:
+            meta = {}
+        obj = meta.get("object") or folder_id or ""
+        path = meta.get("record_url") or f"/lightning/r/{item_id}/view"
+        if obj == "Account":
+            return (subject or item_id, path)
+        if best is None:
+            best = (subject or item_id, path)
+    return best
+
+
 async def main() -> int:
     ss = paths().storage_state(ACCOUNT)
     if not ss.is_file():
@@ -114,18 +147,24 @@ async def main() -> int:
     async with BrowserSession(ACCOUNT, headless=True) as bs:
         page = await bs.new_page()
 
-        # Find a real record from the Account list.
-        await page.goto(f"{origin}/lightning/o/Account/list", wait_until="domcontentloaded", timeout=60_000)
-        if await _wait_for_rows(page) == 0:
-            print("no rows in the Account list — cannot pick a record")
+        # Is the session still alive? A dead one looks exactly like an empty org.
+        await page.goto(origin + "/lightning/page/home", wait_until="domcontentloaded", timeout=60_000)
+        await page.wait_for_timeout(4000)
+        if _looks_like_login(page.url):
+            print(f"SESSION DEAD - landed on a login page: {page.url}")
+            print("Re-send the session from the Edge extension, then re-run.")
+            return 3
+        print(f"session ok, home: {page.url}\n")
+
+        # Pick a record we already stored, so this never depends on a list view.
+        rec = _pick_record(sys.argv[1] if len(sys.argv) > 1 else None)
+        if rec is None:
+            print("no stored Account record and no url argument - pass one:")
+            print("  sf_diag_record.py /lightning/r/Account/001.../view")
             return 2
-        rows = await page.evaluate(_TABLE_JS)
-        if not rows:
-            print("no parsed rows")
-            return 2
-        rec = rows[0]
-        url = origin + (rec.get("href") or f"/lightning/r/{rec['id']}/view")
-        print(f"record: {rec.get('name')!r}\nurl: {url}\n")
+        name, path = rec
+        url = path if path.startswith("http") else origin + path
+        print(f"record: {name!r}\nurl: {url}\n")
 
         await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
         await page.wait_for_timeout(12000)  # let the record page paint
