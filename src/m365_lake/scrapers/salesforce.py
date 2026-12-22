@@ -289,20 +289,25 @@ async def _wait_for_rows(page, timeout_ms: int = 50_000) -> int:
         await page.wait_for_timeout(600)
 
 
-async def _collect_rows(page, budget: int | None) -> list[dict]:
+async def _collect_rows(page, budget: int | None, max_seconds: float = 150.0) -> list[dict]:
     """Harvest every rendered record row, scrolling to pull in virtualized ones.
 
     Lightning's datatable recycles off-screen rows, so a row count can stay flat
     while the actual rows change — we accumulate by record id across scrolls and
     stop when no new ids appear (not when the count holds).
     """
+    import time as _t
+
     found: dict[str, dict] = {}
     stable = 0
     prev = -1
-    # An "All" view can hold hundreds; keep scrolling until no new ids appear
-    # (stable-3) or the budget is met. The cap only bounds a pathological run.
-    max_scrolls = 400 if budget is None else max(60, budget // 5 + 60)
-    for _ in range(max_scrolls):
+    start = _t.monotonic()
+    next_beat = start + 20
+    hit_cap = False
+    # Stop when no NEW ids appear (stable-3), the budget is met, or this view has
+    # had its share of time. The scroll cap must NOT scale with the budget: tying
+    # it to --max-items 10000 gave 2060 iterations and a single view ran 5 minutes.
+    for _ in range(300):
         for r in await page.evaluate(_TABLE_JS):
             found[r["id"]] = r
         if budget is not None and len(found) >= budget:
@@ -314,91 +319,86 @@ async def _collect_rows(page, budget: int | None) -> list[dict]:
         else:
             stable = 0
         prev = len(found)
+        now = _t.monotonic()
+        if now - start >= max_seconds:
+            hit_cap = True
+            break
+        if now >= next_beat:
+            ui.info(SOURCE, f"    … {len(found)} rows so far ({int(now - start)}s)")
+            next_beat = now + 20
         cnt = await page.locator("tr[data-row-key-value]").count()
         if cnt == 0:
             break
         with contextlib.suppress(Exception):
             await page.locator("tr[data-row-key-value]").nth(cnt - 1).scroll_into_view_if_needed(timeout=3000)
-        await page.wait_for_timeout(1000)
+        await page.wait_for_timeout(700)
+    if hit_cap:
+        ui.warn(SOURCE, f"    (stopped scrolling at {len(found)} rows after {int(max_seconds)}s)")
     rows = list(found.values())
     return rows[:budget] if budget is not None else rows
 
 
-async def _open_picker(page) -> bool:
-    """Ensure the list-view picker is open WITH its options rendered.
+async def _open_picker(page) -> list[str]:
+    """Open the list-view picker and return its option labels ([] on failure).
 
-    Waits for an option to exist rather than sleeping a fixed time: enumerating
-    the views closes the menu, and the very next re-open used to be read before
-    it had re-rendered, so the first view of every object was silently skipped.
+    Deliberately close-then-open on every call. Enumerating the views leaves the
+    menu animating shut, so a bare re-click could toggle it back closed or read a
+    stale, empty option list — which silently skipped the first view of every
+    object ("My Accounts"). Polling for an option to exist, after forcing a known
+    closed state, makes it deterministic.
     """
     opts = page.get_by_role("option")
-    try:
-        if await opts.count() > 0:
-            return True  # already open
-        btn = page.get_by_role("button", name=_VIEW_PICKER_NAME)
-        if await btn.count() == 0:
-            return False
-        await btn.first.click(timeout=5000)
-        await opts.first.wait_for(timeout=6000)
-        return await opts.count() > 0
-    except Exception as e:
-        log.debug("list-view picker open failed: %s", e)
-        return False
+    for attempt in (1, 2, 3):
+        try:
+            with contextlib.suppress(Exception):
+                await page.keyboard.press("Escape")
+                await page.wait_for_timeout(400)
+            btn = page.get_by_role("button", name=_VIEW_PICKER_NAME)
+            if await btn.count() == 0:
+                return []
+            await btn.first.click(timeout=5000)
+            with contextlib.suppress(Exception):
+                await opts.first.wait_for(timeout=5000)
+            texts = [t.strip() for t in await opts.all_inner_texts() if t.strip()]
+            if texts:
+                return texts
+        except Exception as e:
+            log.debug("picker open attempt %d failed: %s", attempt, e)
+        await page.wait_for_timeout(800)
+    return []
 
 
 async def _list_views(page) -> list[str]:
-    """Open the list-view picker and return every view's label, then close it.
+    """Return every list-view label the user has for the current object.
 
     Playwright locators pierce the datatable's open shadow DOM, so role=option
     reads the real menu. The labels drive a union pull across all of a user's
     views — the fullest record set reachable without creating anything in the org.
     """
-    try:
-        if not await _open_picker(page):
-            return []
-        texts = [t.strip() for t in await page.get_by_role("option").all_inner_texts() if t.strip()]
-        with contextlib.suppress(Exception):
-            await page.keyboard.press("Escape")
-            await page.wait_for_timeout(400)
-        return texts
-    except Exception as e:
-        log.debug("list-view enumerate failed: %s", e)
-        with contextlib.suppress(Exception):
-            await page.keyboard.press("Escape")
-        return []
+    texts = await _open_picker(page)
+    with contextlib.suppress(Exception):
+        await page.keyboard.press("Escape")
+        await page.wait_for_timeout(400)
+    return texts
 
 
 async def _switch_to_view(page, label: str) -> bool:
-    """Open the picker and click the option whose label equals `label`.
-
-    Retries once: the menu can still be animating shut from the previous read,
-    in which case the re-open lands on a stale (empty) option list.
-    """
-    for attempt in (1, 2):
-        try:
-            if not await _open_picker(page):
-                if attempt == 1:
-                    await page.wait_for_timeout(1200)
-                    continue
-                return False
-            texts = [t.strip() for t in await page.get_by_role("option").all_inner_texts()]
-            idx = next((i for i, t in enumerate(texts) if t == label), -1)
-            if idx < 0:
-                with contextlib.suppress(Exception):
-                    await page.keyboard.press("Escape")
-                    await page.wait_for_timeout(600)
-                if attempt == 1:
-                    continue
-                return False
-            await page.get_by_role("option").nth(idx).click(timeout=5000)
-            await page.wait_for_timeout(800)
-            return True
-        except Exception as e:
-            log.debug("list-view switch to %r failed (attempt %d): %s", label, attempt, e)
-            with contextlib.suppress(Exception):
-                await page.keyboard.press("Escape")
-                await page.wait_for_timeout(600)
-    return False
+    """Open the picker and click the option whose label equals `label`."""
+    texts = await _open_picker(page)
+    idx = next((i for i, t in enumerate(texts) if t == label), -1)
+    if idx < 0:
+        with contextlib.suppress(Exception):
+            await page.keyboard.press("Escape")
+        return False
+    try:
+        await page.get_by_role("option").nth(idx).click(timeout=5000)
+        await page.wait_for_timeout(800)
+        return True
+    except Exception as e:
+        log.debug("clicking view %r failed: %s", label, e)
+        with contextlib.suppress(Exception):
+            await page.keyboard.press("Escape")
+        return False
 
 
 async def _ingest_rows(ctx, obj, origin, view, rows, seen, report) -> int:
