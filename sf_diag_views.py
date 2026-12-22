@@ -76,15 +76,43 @@ async def main() -> int:
             print(f"  {opened}")
 
             # Enumerate option labels (role=option), pierce shadow via locators.
-            try:
-                opts = await page.get_by_role("option").all_inner_texts()
-            except Exception:
-                opts = []
-            opts = [o.strip() for o in opts if o.strip()]
-            print(f"  options ({len(opts)}):")
-            for o in opts[:40]:
-                mark = "  <== ALL?" if o.lower().startswith("all") or "all " in o.lower() else ""
-                print(f"      - {o!r}{mark}")
+            async def enum(tag: str):
+                try:
+                    opts = await page.get_by_role("option").all_inner_texts()
+                except Exception:
+                    opts = []
+                opts = [o.strip() for o in opts if o.strip()]
+                print(f"  options {tag} ({len(opts)}):")
+                for o in opts[:60]:
+                    mark = "  <== ALL?" if o.lower().startswith("all") or "all " in o.lower() else ""
+                    print(f"      - {o!r}{mark}")
+                return opts
+
+            await enum("initial")
+
+            # The picker shows only pinned + recent; a search box reveals the rest,
+            # including Salesforce's default "All Accounts"/"All Contacts" system views.
+            searched = False
+            for finder in (
+                page.get_by_placeholder(re.compile("search list", re.I)),
+                page.get_by_role("combobox"),
+                page.locator('input[type="search"]'),
+            ):
+                try:
+                    if await finder.count() == 0:
+                        continue
+                    box = finder.first
+                    await box.click(timeout=3000)
+                    await box.fill("All")
+                    await page.wait_for_timeout(2000)
+                    searched = True
+                    print("  (typed 'All' into picker search)")
+                    await enum("after search 'All'")
+                    break
+                except Exception as e:
+                    print(f"      (search via one finder failed: {str(e).splitlines()[0][:50]})")
+            if not searched:
+                print("  (no picker search box found to type into)")
 
             # Any anchors that carry a filterName (gives the exact value to navigate to).
             links = page.locator('a[href*="filterName="]')
