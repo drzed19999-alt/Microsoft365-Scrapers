@@ -96,10 +96,15 @@ RELATED_JS = r"""() => {
     const title = _deepText(head).replace(/\s+/g, ' ').trim();
     if (!title || seen.has(title)) continue;
     seen.add(title);
+    // Every genuine related list ends in "(N)" or "(3+)"; the hover preview
+    // panels nested inside the page never do. That is the discriminator.
+    const anchors = _dqa(card, 'a[href]').map(a => [_deepText(a).slice(0, 44),
+                                                    (a.getAttribute('href')||'').slice(0, 110)]);
     out.push({
       title: title.slice(0, 70),
+      isList: /\(\d+\+?\)\s*$/.test(title),
       links: _dqa(card, "a[href*='/lightning/r/']").length,
-      rows: _dqa(card, 'tr').length,
+      anchors: anchors.slice(0, 8),
     });
   }
   return out;
@@ -107,15 +112,28 @@ RELATED_JS = r"""() => {
 
 # Anything that looks like a file / attachment / download target.
 FILES_JS = r"""() => {
-""" + _DQA_JS + r"""
+""" + _DQA_JS + _DEEP_TEXT_JS + r"""
   const out = [];
+  const push = (why, el, href) => out.push([why, _deepText(el).slice(0, 50), (href||'').slice(0, 130)]);
+
+  // 1. anything whose href smells like Salesforce content delivery
   for (const a of _dqa(document, 'a[href]')) {
     const h = a.getAttribute('href') || '';
-    if (/sfc\/servlet|ContentDocument|contentdocument|download|\/sfc\//i.test(h)) {
-      out.push([((a.innerText||a.textContent||'').trim()).slice(0, 60), h.slice(0, 120)]);
+    if (/sfc\/servlet|contentdocument|contentversion|\/sfc\/|download|filePreview|\/file-asset\//i.test(h)) {
+      push('href', a, h);
     }
   }
-  return out.slice(0, 40);
+  // 2. everything inside the Notes & Attachments / Files cards, whatever it is
+  for (const card of _dqa(document, 'article')) {
+    const head = _dqa(card, 'h2')[0] || _dqa(card, 'h3')[0];
+    if (!head) continue;
+    const t = _deepText(head);
+    if (!/attachment|notes|files/i.test(t)) continue;
+    for (const a of _dqa(card, 'a[href]')) push('in-card', a, a.getAttribute('href'));
+    for (const b of _dqa(card, 'button')) push('card-btn', b, '');
+    for (const im of _dqa(card, 'img[src]')) push('card-img', im, im.getAttribute('src'));
+  }
+  return out.slice(0, 50);
 }"""
 
 CANDIDATES = [
@@ -139,13 +157,34 @@ CANDIDATES = [
 
 def _pick_record(arg: str | None) -> tuple[str, str] | None:
     """Take an Account record from the lake, or use the url passed on argv."""
-    if arg:
+    if arg and arg.startswith(("/", "http")):
         return ("(from argv)", arg)
     db = paths().db
     if not db.is_file():
         return None
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     try:
+        if arg:  # a record name - find it among what we already scraped
+            hits = con.execute(
+                "SELECT item_id, subject, folder_id, raw_meta_json FROM items "
+                "WHERE account_id=? AND source='salesforce' AND subject LIKE ? "
+                "ORDER BY length(subject) LIMIT 8",
+                (ACCOUNT, f"%{arg}%"),
+            ).fetchall()
+            if not hits:
+                print(f"no stored record matching {arg!r}")
+                return None
+            if len(hits) > 1:
+                print(f"{len(hits)} matches for {arg!r}; using the first:")
+                for h in hits:
+                    print(f"    {h[1]}  [{h[2]}]")
+            item_id, subject, _folder, meta_json = hits[0]
+            try:
+                meta = json.loads(meta_json or "{}")
+            except Exception:
+                meta = {}
+            return (subject or item_id,
+                    meta.get("record_url") or f"/lightning/r/{item_id}/view")
         rows = con.execute(
             "SELECT item_id, subject, folder_id, raw_meta_json FROM items "
             "WHERE account_id=? AND source='salesforce' LIMIT 400",
@@ -250,14 +289,17 @@ async def main() -> int:
             print(f"  {lab[:34]!r:38} = {val[:70]!r}")
 
         rel = await page.evaluate(RELATED_JS)
-        print(f"\n=== related-list cards ({len(rel)}) ===")
-        for r in rel:
-            print(f"  {r['links']:>3} links {r['rows']:>3} rows  {r['title']}")
+        real = [r for r in rel if r["isList"]]
+        print(f"\n=== related lists ({len(real)} real, {len(rel) - len(real)} preview panels) ===")
+        for r in real:
+            print(f"\n  {r['title']}   ({r['links']} record links)")
+            for text, href in r["anchors"]:
+                print(f"      {text!r:46} {href}")
 
         files = await page.evaluate(FILES_JS)
-        print(f"\n=== file/attachment-ish links ({len(files)}) ===")
-        for name, href in files:
-            print(f"  {name!r} -> {href}")
+        print(f"\n=== files / attachments ({len(files)}) ===")
+        for why, name, href in files:
+            print(f"  [{why:8}] {name!r:40} {href}")
 
         out = paths().logs / f"{ACCOUNT}-salesforce-record-account.html"
         try:
