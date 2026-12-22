@@ -6,10 +6,12 @@ storage_state the Edge bridge imports (see config.salesforce_* and the
 extension's DOMAINS), so no separate login is needed — but the user must have
 opened Salesforce once in the bridged browser so the sid cookie exists.
 
-For each standard object it opens the list view, switches to a view whose name
-starts with "All" (the user creates one per object, scoped to all records;
-falls back to Recently Viewed when none exists), and ingests every row. Two
-Lightning facts were pinned from the real biodesix DOM, not guessed:
+For each standard object it opens the list view and pulls the UNION of every
+list view the user has (My Accounts, Commercial, …), deduped by record id — the
+fullest set reachable without creating anything in the org, since this tenant
+exposes no "All" system view. If an "All …" view does exist it is complete on
+its own and is used alone. Two Lightning facts were pinned from the real
+biodesix DOM, not guessed:
   * the datatable renders inside OPEN shadow DOM, so every row query pierces
     element.shadowRoot (plain querySelectorAll sees nothing) — see _TABLE_JS;
   * list views are chosen through the picker (role=option), not a guessable
@@ -218,6 +220,30 @@ _ROW_COUNT_JS = r"""() => {
 }"""
 
 
+_COUNT_RE = re.compile(r"([\d,]+)\s*\+?\s*items", re.I)
+
+
+async def _list_count(page) -> int | None:
+    """Read the list header's "N items" / "50+ items" / "No items" indicator.
+
+    Reading rendered text (not a pinned selector) lets an empty view short-circuit
+    the row wait instead of burning the whole timeout — which matters now that a
+    full pull visits every view, several of which are empty. Returns the count, 0
+    for an empty view, or None when it is not readable yet.
+    """
+    try:
+        loc = page.get_by_text(re.compile(r"\d\s*\+?\s*items|no items", re.I))
+        if await loc.count() == 0:
+            return None
+        txt = (await loc.first.inner_text()).strip()
+    except Exception:
+        return None
+    if re.search(r"no items", txt, re.I):
+        return 0
+    m = _COUNT_RE.search(txt)
+    return int(m.group(1).replace(",", "")) if m else None
+
+
 async def _wait_for_rows(page, timeout_ms: int = 50_000) -> int:
     """Poll for datatable rows by DOM PRESENCE, not visibility.
 
@@ -229,14 +255,15 @@ async def _wait_for_rows(page, timeout_ms: int = 50_000) -> int:
 
     Measured on the biodesix tenant, the datatable can take ~21s to paint (and
     more on a loaded box), so the timeout is generous. A heartbeat logs the wait
-    and the exact moment rows appear, so the real render time is visible in the
-    run instead of guessed.
+    and the exact moment rows appear. An empty view is detected from its header
+    count and returns fast instead of waiting out the timeout.
     """
     import time as _t
 
     start = _t.monotonic()
     deadline = start + timeout_ms / 1000
     next_beat = start + 6
+    empty_hits = 0
     while True:
         try:
             n = int(await page.evaluate(_ROW_COUNT_JS))
@@ -245,6 +272,14 @@ async def _wait_for_rows(page, timeout_ms: int = 50_000) -> int:
         if n > 0:
             ui.info(SOURCE, f"  · rows appeared after {int(_t.monotonic() - start)}s ({n} in DOM)")
             return n
+        # An empty view says "No items" / "0 items" in its header; two consecutive
+        # reads (to ride out a transient loading state) end the wait early.
+        if await _list_count(page) == 0:
+            empty_hits += 1
+            if empty_hits >= 2:
+                return 0
+        else:
+            empty_hits = 0
         now = _t.monotonic()
         if now >= deadline:
             return 0
@@ -289,78 +324,56 @@ async def _collect_rows(page, budget: int | None) -> list[dict]:
     return rows[:budget] if budget is not None else rows
 
 
-async def _select_all_view(page) -> str | None:
-    """Switch the list to a view whose name starts with "All", via the picker.
+async def _list_views(page) -> list[str]:
+    """Open the list-view picker and return every view's label, then close it.
 
-    Returns the selected view's label, or None if no such view exists (the caller
-    then falls back to Recently Viewed). Uses Playwright locators throughout so it
-    reads and clicks options inside the datatable's open shadow DOM.
+    Playwright locators pierce the datatable's open shadow DOM, so role=option
+    reads the real menu. The labels drive a union pull across all of a user's
+    views — the fullest record set reachable without creating anything in the org.
     """
     try:
         btn = page.get_by_role("button", name=_VIEW_PICKER_NAME)
         if await btn.count() == 0:
-            return None
+            return []
         await btn.first.click(timeout=5000)
         await page.wait_for_timeout(1200)
+        texts = [t.strip() for t in await page.get_by_role("option").all_inner_texts() if t.strip()]
+        with contextlib.suppress(Exception):
+            await page.keyboard.press("Escape")
+        return texts
+    except Exception as e:
+        log.debug("list-view enumerate failed: %s", e)
+        with contextlib.suppress(Exception):
+            await page.keyboard.press("Escape")
+        return []
+
+
+async def _switch_to_view(page, label: str) -> bool:
+    """Open the picker and click the option whose label equals `label`."""
+    try:
+        btn = page.get_by_role("button", name=_VIEW_PICKER_NAME)
+        if await btn.count() == 0:
+            return False
+        await btn.first.click(timeout=5000)
+        await page.wait_for_timeout(1000)
         texts = [t.strip() for t in await page.get_by_role("option").all_inner_texts()]
-        idx = next((i for i, t in enumerate(texts) if t.lower().startswith("all ")), -1)
+        idx = next((i for i, t in enumerate(texts) if t == label), -1)
         if idx < 0:
             with contextlib.suppress(Exception):
                 await page.keyboard.press("Escape")
-            return None
+            return False
         await page.get_by_role("option").nth(idx).click(timeout=5000)
         await page.wait_for_timeout(800)
-        return texts[idx]
+        return True
     except Exception as e:
-        log.debug("list-view select failed: %s", e)
+        log.debug("list-view switch to %r failed: %s", label, e)
         with contextlib.suppress(Exception):
             await page.keyboard.press("Escape")
-        return None
+        return False
 
 
-async def _extract_object(page, ctx, obj: str, origin: str, seen: set, budget: int | None, report) -> int:
-    """Open one object's "All" list view (or Recently Viewed) and ingest its rows."""
-    base = f"{origin}/lightning/o/{obj}/list"
-    ui.step(SOURCE, f"{obj}: opening list view")
-    try:
-        await page.goto(base, wait_until="domcontentloaded", timeout=45_000)
-    except Exception as e:
-        ui.warn(SOURCE, f"  ↳ {obj}: nav failed: {e}")
-        report.errors.append(f"{obj}: nav failed: {e}")
-        return 0
-    if _looks_like_login(page.url):
-        ui.warn(SOURCE, f"  ↳ {obj}: bounced to sign-in")
-        report.errors.append(f"{obj}: bounced to sign-in")
-        return 0
-
-    # Wait for the list-view header (the picker button) so we can switch views,
-    # then prefer an "All …" view; fall back to Recently Viewed if there is none.
-    with contextlib.suppress(Exception):
-        await page.get_by_role("button", name=_VIEW_PICKER_NAME).first.wait_for(timeout=30_000)
-    view = await _select_all_view(page)
-    if view:
-        ui.info(SOURCE, f"  · list view: {view}")
-    else:
-        with contextlib.suppress(Exception):
-            await page.goto(f"{base}?filterName=__Recent", wait_until="domcontentloaded", timeout=45_000)
-        ui.info(SOURCE, "  · no 'All …' view found; using Recently Viewed")
-        view = "Recently Viewed"
-
-    if await _wait_for_rows(page) == 0:
-        await _dump(page, ctx.account_id, f"list-{obj.lower()}-empty")
-        ui.info(SOURCE, f"  ↳ {obj}: no rows rendered (dumped for review)")
-        return 0
-
-    await ctx.ingest.post_folder({
-        "account_id": ctx.account_id,
-        "display_name": ctx.display_name,
-        "source": SOURCE,
-        "folder_id": obj,
-        "name": obj,
-        "full_path": obj,
-    })
-
-    rows = await _collect_rows(page, budget)
+async def _ingest_rows(ctx, obj, origin, view, rows, seen, report) -> int:
+    """Post the not-yet-seen rows for one object; return how many were new."""
     new = 0
     for r in rows:
         rid = r["id"]
@@ -388,7 +401,79 @@ async def _extract_object(page, ctx, obj: str, origin: str, seen: set, budget: i
         seen.add(rid)
         new += 1
         report.items_new += 1
-        if budget is not None and new >= budget:
-            break
-    ui.ok(SOURCE, f"  ↳ {obj}: {new} record(s) from {view}")
     return new
+
+
+async def _extract_object(page, ctx, obj: str, origin: str, seen: set, budget: int | None, report) -> int:
+    """Pull one object across every available list view, deduped by record id.
+
+    Salesforce exposes no "All" system view here, and we create nothing in the
+    org, so the fullest reachable set is the union of the user's own views (My
+    Accounts, Commercial, …). If an "All …" view does exist it is complete on its
+    own, so we take just that and skip the rest.
+    """
+    base = f"{origin}/lightning/o/{obj}/list"
+    ui.step(SOURCE, f"{obj}: opening list view")
+    try:
+        await page.goto(base, wait_until="domcontentloaded", timeout=45_000)
+    except Exception as e:
+        ui.warn(SOURCE, f"  ↳ {obj}: nav failed: {e}")
+        report.errors.append(f"{obj}: nav failed: {e}")
+        return 0
+    if _looks_like_login(page.url):
+        ui.warn(SOURCE, f"  ↳ {obj}: bounced to sign-in")
+        report.errors.append(f"{obj}: bounced to sign-in")
+        return 0
+
+    with contextlib.suppress(Exception):
+        await page.get_by_role("button", name=_VIEW_PICKER_NAME).first.wait_for(timeout=30_000)
+
+    views = await _list_views(page)
+    if not views:
+        # No picker (or it didn't open): take whatever view loaded by default.
+        views = ["(current view)"]
+    all_view = next((v for v in views if v.lower().startswith("all ")), None)
+    targets = [all_view] if all_view else views
+    ui.info(SOURCE, f"  · {obj}: {len(targets)} view(s) to pull: {', '.join(targets)}")
+
+    total_new = 0
+    folder_posted = False
+    first = True
+    for view in targets:
+        if budget is not None and total_new >= budget:
+            break
+        # The default view is already loaded; others need a switch.
+        if not (first and view == "(current view)"):
+            if not await _switch_to_view(page, view):
+                ui.warn(SOURCE, f"  · {view}: could not open; skipped")
+                first = False
+                continue
+        first = False
+
+        if await _wait_for_rows(page) == 0:
+            ui.info(SOURCE, f"  · {view}: empty")
+            continue
+
+        if not folder_posted:
+            await ctx.ingest.post_folder({
+                "account_id": ctx.account_id,
+                "display_name": ctx.display_name,
+                "source": SOURCE,
+                "folder_id": obj,
+                "name": obj,
+                "full_path": obj,
+            })
+            folder_posted = True
+
+        remaining = None if budget is None else budget - total_new
+        rows = await _collect_rows(page, remaining)
+        got = await _ingest_rows(ctx, obj, origin, view, rows, seen, report)
+        total_new += got
+        ui.ok(SOURCE, f"  · {view}: +{got} new (object total {total_new})")
+
+    if total_new == 0 and not folder_posted:
+        await _dump(page, ctx.account_id, f"list-{obj.lower()}-empty")
+        ui.info(SOURCE, f"  ↳ {obj}: no new records across {len(targets)} view(s)")
+    else:
+        ui.ok(SOURCE, f"  ↳ {obj}: {total_new} record(s) across {len(targets)} view(s)")
+    return total_new
