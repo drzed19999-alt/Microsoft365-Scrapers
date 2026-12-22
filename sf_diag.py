@@ -18,15 +18,14 @@ import asyncio
 import re
 import sys
 
-from m365_lake.config import BROWSER_CHANNEL, BROWSER_LOCALE, paths, salesforce_landings
+from m365_lake.browser import BrowserSession
+from m365_lake.config import paths, salesforce_landings
 
 ACCOUNT = "biodesix"
 ROW_JS = "() => document.querySelectorAll('tr[data-row-key-value]').length"
 
 
 async def main() -> int:
-    from playwright.async_api import async_playwright
-
     ss = paths().storage_state(ACCOUNT)
     if not ss.is_file():
         print(f"no storage_state for {ACCOUNT} at {ss}")
@@ -40,16 +39,10 @@ async def main() -> int:
     print(f"origin={origin}")
     print(f"opening {url}\n")
 
-    async with async_playwright() as pw:
-        kwargs = {"headless": True}
-        if BROWSER_CHANNEL:
-            kwargs["channel"] = BROWSER_CHANNEL
-        try:
-            browser = await pw.chromium.launch(**kwargs)
-        except Exception:
-            browser = await pw.chromium.launch(headless=True)
-        ctx = await browser.new_context(storage_state=str(ss), locale=BROWSER_LOCALE)
-        page = await ctx.new_page()
+    # Use BrowserSession so the launch (proxy/--no-proxy-server, channel,
+    # storage_state) is identical to the real scraper.
+    async with BrowserSession(ACCOUNT, headless=True) as bs:
+        page = await bs.new_page()
         await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
 
         for step in range(12):
@@ -57,18 +50,15 @@ async def main() -> int:
             t = (step + 1) * 3
             # main-frame evaluate, distinguishing a thrown error from a real 0
             try:
-                main_n = await page.evaluate(ROW_JS)
-                main_s = str(main_n)
+                main_s = str(await page.evaluate(ROW_JS))
             except Exception as e:
                 main_s = f"THREW: {str(e).splitlines()[0][:70]}"
             frames = page.frames
-            line = f"t={t:>2}s  url={page.url[:55]:<55}  main={main_s}  frames={len(frames)}"
-            print(line)
+            print(f"t={t:>2}s  url={page.url[:55]:<55}  main={main_s}  frames={len(frames)}")
             if len(frames) > 1:
                 for fr in frames:
                     try:
-                        c = await fr.evaluate(ROW_JS)
-                        c_s = str(c)
+                        c_s = str(await fr.evaluate(ROW_JS))
                     except Exception as e:
                         c_s = f"THREW:{str(e).splitlines()[0][:40]}"
                     tag = "MAIN" if fr is page.main_frame else "sub "
@@ -77,8 +67,7 @@ async def main() -> int:
         content = await page.content()
         n_content = len(re.findall(r'data-row-key-value="\w{15,18}"', content))
         print(f"\ncontent() rows: {n_content}")
-        print(f"content() frames serialized? iframe tags: {content.count('<iframe')}")
-        await browser.close()
+        print(f"content() iframe tags: {content.count('<iframe')}")
     return 0
 
 
