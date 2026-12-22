@@ -335,7 +335,16 @@ async def serve_viewer(request: web.Request) -> web.Response | web.FileResponse:
         candidate = candidate / "index.html"
     if not candidate.is_file():
         candidate = viewer_root / "index.html"
-    return web.FileResponse(candidate)
+    # The viewer is updated in place by update.ps1, so a cached app.js silently
+    # runs yesterday's code against today's data - which looks like a bug in the
+    # app rather than a stale file, and costs a round of "did you hard refresh?".
+    # It is a loopback server reading from disk per request; revalidating always
+    # costs nothing worth having.
+    return web.FileResponse(candidate, headers={
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+        "Pragma": "no-cache",
+        "Expires": "0",
+    })
 
 
 def build_app(db_path: Path | None = None, blob_root: Path | None = None, viewer_root: Path | None = None) -> web.Application:

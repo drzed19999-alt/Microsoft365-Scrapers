@@ -262,6 +262,12 @@ async function loadItem(source, itemId){
   let item;
   try { ({ item } = await api("/item",{ account_id:state.accountId, source, item_id:itemId })); }
   catch(e){ box.innerHTML = `<div class="empty">Error: ${esc(e.message)}</div>`; return; }
+  if (!item){
+    box.innerHTML = `<div class="pane-pad"><div class="empty">That record is not in the lake
+      (source <code>${esc(source)}</code>, id <code>${esc(itemId)}</code>).</div></div>`;
+    syncSfMode(true);
+    return;
+  }
   box.innerHTML = "";
   // A throw in a renderer used to leave the pane blank with nothing in the UI
   // to say why - the error only reached the console. Show it instead.
