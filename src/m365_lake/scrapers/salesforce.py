@@ -220,6 +220,19 @@ _ROW_COUNT_JS = r"""() => {
 }"""
 
 
+# Scroll the last rendered row into view AND return the data-row count, in one
+# cheap call. Doing this with Playwright locators (count + scroll_into_view_if_
+# needed) cost minutes once a view held ~1000 rows, because every locator has to
+# resolve against a huge shadow-DOM accessibility tree.
+_SCROLL_LAST_JS = r"""() => {
+""" + _DQA_JS + r"""
+  const rows = _dqa(document, 'tr[data-row-key-value]');
+  if (!rows.length) return 0;
+  try { rows[rows.length - 1].scrollIntoView({block: 'end'}); } catch (e) {}
+  return rows.filter(tr => _isId(tr.getAttribute('data-row-key-value'))).length;
+}"""
+
+
 _COUNT_RE = re.compile(r"([\d,]+)\s*\+?\s*items", re.I)
 
 
@@ -289,7 +302,7 @@ async def _wait_for_rows(page, timeout_ms: int = 50_000) -> int:
         await page.wait_for_timeout(600)
 
 
-async def _collect_rows(page, budget: int | None, max_seconds: float = 150.0) -> list[dict]:
+async def _collect_rows(page, budget: int | None, max_seconds: float = 600.0) -> list[dict]:
     """Harvest every rendered record row, scrolling to pull in virtualized ones.
 
     Lightning's datatable recycles off-screen rows, so a row count can stay flat
@@ -307,7 +320,9 @@ async def _collect_rows(page, budget: int | None, max_seconds: float = 150.0) ->
     # Stop when no NEW ids appear (stable-3), the budget is met, or this view has
     # had its share of time. The scroll cap must NOT scale with the budget: tying
     # it to --max-items 10000 gave 2060 iterations and a single view ran 5 minutes.
-    for _ in range(300):
+    # The ceilings are a safety net, not the normal exit — a 150s cap truncated
+    # real views at 598 and 965 rows while they were still growing.
+    for _ in range(900):
         for r in await page.evaluate(_TABLE_JS):
             found[r["id"]] = r
         if budget is not None and len(found) >= budget:
@@ -326,12 +341,15 @@ async def _collect_rows(page, budget: int | None, max_seconds: float = 150.0) ->
         if now >= next_beat:
             ui.info(SOURCE, f"    … {len(found)} rows so far ({int(now - start)}s)")
             next_beat = now + 20
-        cnt = await page.locator("tr[data-row-key-value]").count()
+        # One JS call scrolls and counts; locator-based scrolling got pathologically
+        # slow (minutes) once a view held ~1000 rows.
+        try:
+            cnt = int(await page.evaluate(_SCROLL_LAST_JS))
+        except Exception:
+            cnt = 0
         if cnt == 0:
             break
-        with contextlib.suppress(Exception):
-            await page.locator("tr[data-row-key-value]").nth(cnt - 1).scroll_into_view_if_needed(timeout=3000)
-        await page.wait_for_timeout(700)
+        await page.wait_for_timeout(500)
     if hit_cap:
         ui.warn(SOURCE, f"    (stopped scrolling at {len(found)} rows after {int(max_seconds)}s)")
     rows = list(found.values())
@@ -467,17 +485,20 @@ async def _extract_object(page, ctx, obj: str, origin: str, seen: set, budget: i
 
     total_new = 0
     folder_posted = False
-    first = True
     for view in targets:
         if budget is not None and total_new >= budget:
             break
-        # The default view is already loaded; others need a switch.
-        if not (first and view == "(current view)"):
+        if view != "(current view)":
+            # Reload the list before switching. After scrolling deep through a big
+            # view the picker refuses to open, which silently skipped the next view
+            # ("My Accounts" after Commercial's 150s scroll). A fresh page is the
+            # state the picker is known to work from.
+            with contextlib.suppress(Exception):
+                await page.goto(base, wait_until="domcontentloaded", timeout=45_000)
+                await page.get_by_role("button", name=_VIEW_PICKER_NAME).first.wait_for(timeout=30_000)
             if not await _switch_to_view(page, view):
                 ui.warn(SOURCE, f"  · {view}: could not open; skipped")
-                first = False
                 continue
-        first = False
 
         if await _wait_for_rows(page) == 0:
             ui.info(SOURCE, f"  · {view}: empty")
