@@ -23,6 +23,30 @@ from m365_lake.scrapers.salesforce import _DQA_JS, _looks_like_login
 
 ACCOUNT = "biodesix"
 
+# Reading a field value needs the COMPOSED tree, not the light DOM: the value
+# sits inside its own shadow root, so innerText/textContent on the host return
+# "". Walk shadow roots in place of light children, and resolve <slot> to its
+# assigned nodes, which is what the browser actually paints.
+_DEEP_TEXT_JS = r"""
+  const _deepText = (root) => {
+    const parts = [];
+    const walk = (n) => {
+      if (!n) return;
+      if (n.nodeType === 3) { parts.push(n.nodeValue); return; }
+      if (n.nodeType !== 1) return;
+      if (n.tagName === 'SLOT') {
+        let assigned = [];
+        try { assigned = n.assignedNodes({flatten: true}); } catch (e) {}
+        if (assigned.length) { assigned.forEach(walk); return; }
+      }
+      if (n.shadowRoot) { n.shadowRoot.childNodes.forEach(walk); return; }
+      n.childNodes.forEach(walk);
+    };
+    walk(root);
+    return parts.join(' ').replace(/\s+/g, ' ').trim();
+  };
+"""
+
 # Count how many of each candidate structure exists, piercing shadow DOM.
 PROBE_JS = r"""(sels) => {
 """ + _DQA_JS + r"""
@@ -35,39 +59,48 @@ PROBE_JS = r"""(sels) => {
 
 # Field label/value pairs, tried several ways.
 FIELDS_JS = r"""() => {
-""" + _DQA_JS + r"""
-  const txt = e => ((e.innerText || e.textContent || '').trim());
-  const res = {};
+""" + _DQA_JS + _DEEP_TEXT_JS + r"""
+  const out = [];
+  for (const it of _dqa(document, 'records-record-layout-item')) {
+    const l = _dqa(it, '.test-id__field-label')[0];
+    const v = _dqa(it, '.test-id__field-value')[0];
+    if (!l && !v) continue;
+    out.push([l ? _deepText(l) : '', v ? _deepText(v) : '']);
+  }
+  return out;
+}"""
 
-  // A: Lightning's own test ids
-  res.A_testid = _dqa(document, '.test-id__field-label-container, records-record-layout-item')
-    .slice(0, 400).map(it => {
-      const l = it.querySelector('.test-id__field-label') || _dqa(it, '.test-id__field-label')[0];
-      const v = it.querySelector('.test-id__field-value') || _dqa(it, '.test-id__field-value')[0];
-      return (l || v) ? [l ? txt(l) : '', v ? txt(v) : ''] : null;
-    }).filter(Boolean);
-
-  // B: generic <dt>/<dd> pairs (Lightning often renders detail as a description list)
-  const dts = _dqa(document, 'dt'), dds = _dqa(document, 'dd');
-  res.B_dl = dts.slice(0, 400).map((d, i) => [txt(d), dds[i] ? txt(dds[i]) : '']);
-
-  // C: lightning-output-field with a label slot
-  res.C_outputfield = _dqa(document, 'lightning-output-field').slice(0, 400)
-    .map(f => [txt(_dqa(f, 'label')[0] || {innerText:''}), txt(f)]);
-
-  return res;
+# Which section each field sits under (Details / Address Information / ...).
+SECTIONS_JS = r"""() => {
+""" + _DQA_JS + _DEEP_TEXT_JS + r"""
+  return _dqa(document, 'records-record-layout-section').map(sec => {
+    const items = _dqa(sec, 'records-record-layout-item');
+    const head = _dqa(sec, 'h3')[0] || _dqa(sec, 'button')[0];
+    return {
+      title: head ? _deepText(head).slice(0, 60) : '(untitled)',
+      fields: items.length,
+    };
+  });
 }"""
 
 # Related-list cards: observe rendered headings that look like "Name (3+)".
 RELATED_JS = r"""() => {
-""" + _DQA_JS + r"""
-  const txt = e => ((e.innerText || e.textContent || '').trim());
-  const heads = [];
-  for (const e of _dqa(document, 'h1,h2,h3,span,a')) {
-    const t = txt(e);
-    if (t && t.length < 70 && /\(\d+\+?\)\s*$/.test(t)) heads.push(t);
+""" + _DQA_JS + _DEEP_TEXT_JS + r"""
+  const out = [];
+  const seen = new Set();
+  for (const card of _dqa(document, 'article, lst-related-list-view-manager, lst-related-list-container')) {
+    const head = _dqa(card, 'h2')[0] || _dqa(card, 'h3')[0];
+    if (!head) continue;
+    const title = _deepText(head).replace(/\s+/g, ' ').trim();
+    if (!title || seen.has(title)) continue;
+    seen.add(title);
+    out.push({
+      title: title.slice(0, 70),
+      links: _dqa(card, "a[href*='/lightning/r/']").length,
+      rows: _dqa(card, 'tr').length,
+    });
   }
-  return [...new Set(heads)];
+  return out;
 }"""
 
 # Anything that looks like a file / attachment / download target.
@@ -170,22 +203,41 @@ async def main() -> int:
         await page.wait_for_timeout(12000)  # let the record page paint
         print(f"landed: {page.url}\n")
 
+        # Lightning renders related lists only as they are scrolled into view.
+        # Without this the page reports ~4 of its ~10 cards and zero files.
+        print("scrolling to force lazy related lists…")
+        last = -1
+        for i in range(14):
+            await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            await page.wait_for_timeout(1200)
+            height = await page.evaluate("document.body.scrollHeight")
+            cards = await page.evaluate(
+                "(() => {" + _DQA_JS + " return _dqa(document, 'article').length; })()")
+            if height == last and i > 3:
+                break
+            last = height
+        print(f"  settled: {cards} article cards\n")
+
         counts = await page.evaluate(PROBE_JS, CANDIDATES)
         print("=== structure counts (shadow-piercing) ===")
         for k in CANDIDATES:
             print(f"  {counts.get(k, 0):>6}  {k}")
 
+        secs = await page.evaluate(SECTIONS_JS)
+        print(f"\n=== layout sections ({len(secs)}) ===")
+        for sec in secs:
+            print(f"  {sec['fields']:>3} fields  {sec['title']}")
+
         fields = await page.evaluate(FIELDS_JS)
-        for key in ("A_testid", "B_dl", "C_outputfield"):
-            pairs = [p for p in fields.get(key, []) if p and (p[0] or p[1])]
-            print(f"\n=== fields via {key} ({len(pairs)}) ===")
-            for lab, val in pairs[:18]:
-                print(f"  {lab[:34]!r:38} = {val[:60]!r}")
+        filled = [f for f in fields if f[1]]
+        print(f"\n=== fields ({len(fields)} found, {len(filled)} with a value) ===")
+        for lab, val in fields:
+            print(f"  {lab[:34]!r:38} = {val[:70]!r}")
 
         rel = await page.evaluate(RELATED_JS)
-        print(f"\n=== related-list headings ({len(rel)}) ===")
-        for r in rel[:30]:
-            print(f"  {r}")
+        print(f"\n=== related-list cards ({len(rel)}) ===")
+        for r in rel:
+            print(f"  {r['links']:>3} links {r['rows']:>3} rows  {r['title']}")
 
         files = await page.evaluate(FILES_JS)
         print(f"\n=== file/attachment-ish links ({len(files)}) ===")
