@@ -1,4 +1,4 @@
-"""Salesforce scraper — FIRST PASS: reach the org, diagnose the session, dump DOM.
+"""Salesforce scraper — reach the org via the bridged session and ingest records.
 
 Salesforce is not a Microsoft 365 surface; it's a separate product reached
 through SSO from the M365 app launcher. Its session rides in the same
@@ -6,16 +6,20 @@ storage_state the Edge bridge imports (see config.salesforce_* and the
 extension's DOMAINS), so no separate login is needed — but the user must have
 opened Salesforce once in the bridged browser so the sid cookie exists.
 
-This pass does NOT pin record selectors. Salesforce Lightning is a deeply
-virtualized SPA and guessing selectors is exactly how you get a scraper that
-reports success and stores nothing (see memory: feedback-dom-scraping). So it
-navigates to the Lightning home and a few standard-object list views, saves
-each rendered DOM to logs/, and reports clearly. Pin from those dumps next.
+For each standard object it opens the list view, switches to a view whose name
+starts with "All" (the user creates one per object, scoped to all records;
+falls back to Recently Viewed when none exists), and ingests every row. Two
+Lightning facts were pinned from the real biodesix DOM, not guessed:
+  * the datatable renders inside OPEN shadow DOM, so every row query pierces
+    element.shadowRoot (plain querySelectorAll sees nothing) — see _TABLE_JS;
+  * list views are chosen through the picker (role=option), not a guessable
+    filterName, which varies per org.
 """
 from __future__ import annotations
 
 import contextlib
 import logging
+import re
 
 from m365_lake import log_ui as ui
 from m365_lake.config import paths, salesforce_cookie_domains, salesforce_landings
@@ -26,9 +30,18 @@ log = logging.getLogger("m365_lake.scrapers.salesforce")
 
 SOURCE = "salesforce"
 
-# Standard objects worth dumping a list view for. Lightning addresses each at
-# /lightning/o/<Object>/list; __Recent is the one list view every org has.
+# Standard objects worth pulling a list view for. Lightning addresses each at
+# /lightning/o/<Object>/list; __Recent (Recently Viewed) is the fallback view
+# every org has when no "All" view is defined.
 _LIST_OBJECTS = ("Account", "Contact", "Lead", "Opportunity", "Case", "Task")
+
+# This org (and many) exposes no "All Accounts"/"All Contacts" system view — only
+# filtered segments (My Accounts, Commercial, …). So rather than guess a filter
+# name, open the list-view picker and switch to whatever view the user named
+# starting with "All" (they create one per object, scoped to all records). The
+# picker button's accessible name is "Select a List View"; options are role=option
+# and Playwright locators pierce the datatable's shadow DOM to read/click them.
+_VIEW_PICKER_NAME = re.compile(r"select a list view", re.I)
 
 # Substrings that mean we landed on a sign-in / identity challenge, not the org.
 _LOGIN_MARKERS = (
@@ -251,7 +264,10 @@ async def _collect_rows(page, budget: int | None) -> list[dict]:
     found: dict[str, dict] = {}
     stable = 0
     prev = -1
-    for _ in range(60):
+    # An "All" view can hold hundreds; keep scrolling until no new ids appear
+    # (stable-3) or the budget is met. The cap only bounds a pathological run.
+    max_scrolls = 400 if budget is None else max(60, budget // 5 + 60)
+    for _ in range(max_scrolls):
         for r in await page.evaluate(_TABLE_JS):
             found[r["id"]] = r
         if budget is not None and len(found) >= budget:
@@ -273,12 +289,41 @@ async def _collect_rows(page, budget: int | None) -> list[dict]:
     return rows[:budget] if budget is not None else rows
 
 
+async def _select_all_view(page) -> str | None:
+    """Switch the list to a view whose name starts with "All", via the picker.
+
+    Returns the selected view's label, or None if no such view exists (the caller
+    then falls back to Recently Viewed). Uses Playwright locators throughout so it
+    reads and clicks options inside the datatable's open shadow DOM.
+    """
+    try:
+        btn = page.get_by_role("button", name=_VIEW_PICKER_NAME)
+        if await btn.count() == 0:
+            return None
+        await btn.first.click(timeout=5000)
+        await page.wait_for_timeout(1200)
+        texts = [t.strip() for t in await page.get_by_role("option").all_inner_texts()]
+        idx = next((i for i, t in enumerate(texts) if t.lower().startswith("all ")), -1)
+        if idx < 0:
+            with contextlib.suppress(Exception):
+                await page.keyboard.press("Escape")
+            return None
+        await page.get_by_role("option").nth(idx).click(timeout=5000)
+        await page.wait_for_timeout(800)
+        return texts[idx]
+    except Exception as e:
+        log.debug("list-view select failed: %s", e)
+        with contextlib.suppress(Exception):
+            await page.keyboard.press("Escape")
+        return None
+
+
 async def _extract_object(page, ctx, obj: str, origin: str, seen: set, budget: int | None, report) -> int:
-    """Open one object's Recently-Viewed list view and ingest its rows."""
-    url = f"{origin}/lightning/o/{obj}/list?filterName=__Recent"
+    """Open one object's "All" list view (or Recently Viewed) and ingest its rows."""
+    base = f"{origin}/lightning/o/{obj}/list"
     ui.step(SOURCE, f"{obj}: opening list view")
     try:
-        await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+        await page.goto(base, wait_until="domcontentloaded", timeout=45_000)
     except Exception as e:
         ui.warn(SOURCE, f"  ↳ {obj}: nav failed: {e}")
         report.errors.append(f"{obj}: nav failed: {e}")
@@ -287,6 +332,19 @@ async def _extract_object(page, ctx, obj: str, origin: str, seen: set, budget: i
         ui.warn(SOURCE, f"  ↳ {obj}: bounced to sign-in")
         report.errors.append(f"{obj}: bounced to sign-in")
         return 0
+
+    # Wait for the list-view header (the picker button) so we can switch views,
+    # then prefer an "All …" view; fall back to Recently Viewed if there is none.
+    with contextlib.suppress(Exception):
+        await page.get_by_role("button", name=_VIEW_PICKER_NAME).first.wait_for(timeout=30_000)
+    view = await _select_all_view(page)
+    if view:
+        ui.info(SOURCE, f"  · list view: {view}")
+    else:
+        with contextlib.suppress(Exception):
+            await page.goto(f"{base}?filterName=__Recent", wait_until="domcontentloaded", timeout=45_000)
+        ui.info(SOURCE, "  · no 'All …' view found; using Recently Viewed")
+        view = "Recently Viewed"
 
     if await _wait_for_rows(page) == 0:
         await _dump(page, ctx.account_id, f"list-{obj.lower()}-empty")
@@ -322,6 +380,7 @@ async def _extract_object(page, ctx, obj: str, origin: str, seen: set, budget: i
             "body_text": body,
             "raw_meta": {
                 "object": obj,
+                "list_view": view,
                 "record_url": (origin + r["href"]) if r.get("href") else None,
                 "columns": cols,
             },
@@ -331,5 +390,5 @@ async def _extract_object(page, ctx, obj: str, origin: str, seen: set, budget: i
         report.items_new += 1
         if budget is not None and new >= budget:
             break
-    ui.ok(SOURCE, f"  ↳ {obj}: {new} record(s)")
+    ui.ok(SOURCE, f"  ↳ {obj}: {new} record(s) from {view}")
     return new
