@@ -207,10 +207,87 @@ class ScrapeGuardTests(_Home):
         _rc, seen = self._scrape("all")
         self.assertEqual(seen["sources"], ["salesforce"])
 
+    def test_lists_done_is_remembered_by_the_next_run(self) -> None:
+        async def lists_read(account_id, display, sources, max_items, full, **kw):
+            kw["on_progress"]("lists_done")
+            return []
+
+        with patch.object(cli, "_ensure_server_running", lambda: None), \
+             patch.object(cli, "_run_sources", lists_read), \
+             contextlib.redirect_stdout(io.StringIO()):
+            cli.main(["scrape", "acme", "--source", "salesforce", "--deep"])
+        first = cli._read_run("acme")["lists_done_at"]
+        self.assertTrue(first)
+        self._scrape("salesforce")                     # a records-only run reads no lists
+        self.assertEqual(cli._read_run("acme")["lists_done_at"], first)
+
+    def test_reset_clears_run_history_but_not_under_a_window(self) -> None:
+        cli._write_run("acme", {"status": "running", "pid": self._other_python()})
+        with patch.object(cli, "_ensure_server_running", lambda: None), \
+             patch.object(cli.urllib.request, "urlopen") as urlopen, \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main(["reset", "acme", "--yes"]), 3)
+            urlopen.assert_not_called()
+            cli._write_run("acme", {"status": "finished", "lists_done_at": cli._now()})
+            cli._write_run("acme", {"status": "finished"}, "microsoft")
+            self.assertEqual(cli.main(["reset", "acme", "--yes"]), 0)
+        self.assertIsNone(cli._read_run("acme"))
+        self.assertIsNone(cli._read_run("acme", "microsoft"))
+
     def test_run_file_says_stopped_on_a_crash(self) -> None:
         with self.assertRaises(RuntimeError):
             self._scrape("salesforce", boom=RuntimeError("x"))
         self.assertEqual(cli._read_run("acme")["status"], "stopped")
+
+
+class ListsDoneTests(unittest.TestCase):
+    """The real Salesforce scrape says "lists_done" only after a full list pass."""
+
+    def _run(self, **ctx_kw) -> list[str]:
+        from m365_lake.scrapers import salesforce as sf
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        landing = "https://acme.lightning.force.com/lightning/page/home"
+
+        class Page:
+            url = ""
+
+            async def goto(self, url, **kw):
+                self.url = url
+
+            async def wait_for_timeout(self, ms):
+                pass
+
+            async def close(self):
+                pass
+
+        said: list[str] = []
+
+        async def new_page():
+            return Page()
+
+        ctx = SimpleNamespace(account_id="acme", display_name="acme", full=False, max_items=None,
+                              deep=True, deep_only=False, deep_objects=(), deep_match="",
+                              deep_follow=True, on_progress=said.append,
+                              ingest=SimpleNamespace(seen_ids=AsyncMock(return_value=set())),
+                              browser=SimpleNamespace(new_page=new_page))
+        for k, v in ctx_kw.items():
+            setattr(ctx, k, v)
+        with patch.object(sf, "salesforce_landings", lambda _a: [landing]), \
+             patch.object(sf, "_org_tabs", AsyncMock(return_value=(["Account", "Contact"], {}, {}))), \
+             patch.object(sf, "_extract_object", AsyncMock(return_value=1)), \
+             patch.object(sf, "_deep_pass", AsyncMock()), \
+             contextlib.redirect_stdout(io.StringIO()):
+            asyncio.run(sf.scrape(ctx))
+        return said
+
+    def test_full_list_pass(self) -> None:
+        self.assertEqual(self._run(), ["lists_done"])
+
+    def test_not_with_a_cap_or_when_lists_are_skipped(self) -> None:
+        self.assertEqual(self._run(max_items=10), [])
+        self.assertEqual(self._run(deep_only=True), [])
 
 
 class WindowTests(_Home):
@@ -257,8 +334,69 @@ class MenuTests(_Home):
 
     @unittest.skipUnless(os.name == "nt", "a console window of its own is Windows-only")
     def test_quick_test_is_ten_records(self) -> None:
-        popen, _u, _t = self._menu(["s", "", "b", "", "0"])
+        popen, _u, _t = self._menu(["s", "", "c", "", "0"])
         self.assertEqual(popen.call_args.args[0][-2:], ["--max-items", "10"])
+
+    def _lake_with(self, opened: int, total: int) -> None:
+        """A lake holding `total` Salesforce records, `opened` of them opened."""
+        import sqlite3
+        from m365_lake.storage import db
+        con = sqlite3.connect(paths().db)
+        con.executescript(db.SCHEMA)
+        for i in range(total):
+            meta = {"deep": True} if i < opened else {}
+            con.execute("INSERT INTO items(account_id,source,item_id,folder_id,item_type,subject,"
+                        "raw_meta_json,scraped_at) VALUES('acme','salesforce',?,'Account','Account',"
+                        "'x',?,'x')", (f"001{i:015d}", json.dumps(meta)))
+        con.execute("INSERT INTO items(account_id,source,item_id,folder_id,item_type,subject,"
+                    "raw_meta_json,scraped_at) VALUES('acme','outlook','m1','Inbox','mail','x','{}','x')")
+        con.commit()
+        con.close()
+
+    @unittest.skipUnless(os.name == "nt", "a console window of its own is Windows-only")
+    def test_after_a_stop_enter_carries_on_with_the_records(self) -> None:
+        self._lake_with(opened=3, total=10)
+        cli._write_run("acme", {"status": "running", "pid": self._dead_pid(), "window": True,
+                                "started": cli._now(), "lists_done_at": cli._now()})
+        popen, _u, text = self._menu(["s", "", "", "", "0"])      # s -> [acme] -> [b] -> Enter -> 0
+        self.assertEqual(popen.call_args.args[0][3:],
+                         ["scrape", "acme", "--source", "salesforce", "--deep", "--deep-only",
+                          "--window"])
+        self.assertIn("Choose [a/b/c] [b]", "".join(self.prompts))
+        self.assertIn("7 of 10 records left", text)
+
+    @unittest.skipUnless(os.name == "nt", "a console window of its own is Windows-only")
+    def test_lists_never_read_in_full_means_everything(self) -> None:
+        self._lake_with(opened=3, total=10)                    # e.g. after a 10-record test
+        cli._write_run("acme", {"status": "finished", "pid": 1, "ended": cli._now()})
+        popen, _u, _t = self._menu(["s", "", "", "", "0"])
+        self.assertNotIn("--deep-only", popen.call_args.args[0])
+        self.assertIn("Choose [a/b/c] [a]", "".join(self.prompts))
+
+    @unittest.skipUnless(os.name == "nt", "a console window of its own is Windows-only")
+    def test_carry_on_with_nothing_saved_reads_the_lists(self) -> None:
+        popen, _u, text = self._menu(["s", "", "b", "", "0"])
+        self.assertNotIn("--deep-only", popen.call_args.args[0])
+        self.assertIn("reading the lists first", text)
+
+    @unittest.skipUnless(os.name == "nt", "a console window of its own is Windows-only")
+    def test_3_starts_over_only_when_asked(self) -> None:
+        self._lake_with(opened=0, total=0)                     # one Outlook message saved
+        popen, _u, text = self._menu(["3", "", "", "", "0"])     # [y/N] -> Enter = no
+        popen.assert_not_called()
+        self.assertIn("all 1 saved Microsoft items again", text)
+        self.assertIn("use 4", text)
+        popen, _u, _t = self._menu(["3", "", "y", "", "0"])
+        self.assertIn("--full", popen.call_args.args[0])
+
+    def test_labels_say_which_carries_on(self) -> None:
+        _p, _u, text = self._menu(["0"])
+        self.assertIn("3  Microsoft apps, start over", text)
+        self.assertIn("4  Microsoft apps, carry on", text)
+        cli._write_run("acme", {"status": "stopped", "ended": cli._now(), "label": "Microsoft apps",
+                                "sources": ["outlook"]}, "microsoft")
+        _p, _u, text = self._menu(["0"])
+        self.assertIn("4 carries on", text)
 
     @unittest.skipUnless(os.name == "nt", "a console window of its own is Windows-only")
     def test_3_and_5_open_microsoft_windows(self) -> None:

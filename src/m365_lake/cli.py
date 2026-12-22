@@ -189,6 +189,7 @@ async def _run_sources(
     edge_profile: str = "Default",
     edge_user_data_dir: str | None = None,
     on_source=None,
+    on_progress=None,
 ) -> list[ScrapeReport]:
     reports: list[ScrapeReport] = []
     session = (
@@ -210,6 +211,7 @@ async def _run_sources(
                 deep_only=deep_only,
                 deep_match=deep_match,
                 deep_follow=deep_follow,
+                on_progress=on_progress,
             )
             for src in sources:
                 if on_source is not None:
@@ -372,6 +374,23 @@ def _sf_counts(account_id: str) -> tuple[int, int]:
         return (0, 0)
 
 
+def _ms_count(account_id: str) -> int:
+    """How many Microsoft items (every source but Salesforce) the lake holds."""
+    try:
+        import sqlite3
+        dbp = paths().db
+        if not dbp.is_file():
+            return 0
+        con = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True)
+        try:
+            return int(con.execute("SELECT COUNT(*) FROM items WHERE account_id=? "
+                                   "AND source != 'salesforce'", (account_id,)).fetchone()[0])
+        finally:
+            con.close()
+    except Exception:
+        return 0
+
+
 def _job_status(account_id: str, job: str) -> str | None:
     """One line for the menu: how this job's window is doing, or how it ended."""
     run = _read_run(account_id, job)
@@ -379,7 +398,7 @@ def _job_status(account_id: str, job: str) -> str | None:
         return None
     P, FG, D = ui.paint, ui.FG, ui.DIM
     label = run.get("label") or JOBS[job]
-    again = "s carries on" if job == "salesforce" else "3 or 4 runs it again"
+    again = "s carries on" if job == "salesforce" else "4 carries on"
     if job == "salesforce":
         opened, total = _sf_counts(account_id)
         prog = f" · {opened:,} of {total:,} records opened" if total else ""
@@ -563,11 +582,22 @@ def _scrape(args: argparse.Namespace) -> int:
     window = bool(getattr(args, "window", False))
     runs: dict[str, dict] = {}
     for job, srcs in jobs.items():
+        before = _read_run(account_id, job) or {}
         runs[job] = {"status": "running", "pid": os.getpid(), "started": _now(),
                      "window": window, "label": _job_label(job, srcs), "sources": srcs,
                      "full": bool(args.full), "deep": bool(getattr(args, "deep", False)),
-                     "max_items": args.max_items}
+                     "deep_only": bool(getattr(args, "deep_only", False)),
+                     "max_items": args.max_items,
+                     # Lists read in full by an earlier run stay read: a run that
+                     # only carries on with the records builds on them.
+                     "lists_done_at": before.get("lists_done_at")}
         _write_run(account_id, runs[job], job)
+
+    def on_progress(milestone: str) -> None:
+        if milestone == "lists_done" and "salesforce" in runs:
+            runs["salesforce"] = {**runs["salesforce"], "lists_done_at": _now()}
+            with contextlib.suppress(Exception):
+                _write_run(account_id, runs["salesforce"], "salesforce")
 
     def on_source(src: str, done: list[ScrapeReport]) -> None:
         """Tell the menu which app the Microsoft window is on."""
@@ -580,6 +610,7 @@ def _scrape(args: argparse.Namespace) -> int:
             _write_run(account_id, runs[job], job)
 
     run_kwargs["on_source"] = on_source
+    run_kwargs["on_progress"] = on_progress
     try:
         reports = asyncio.run(
             _run_sources(account_id, display, sources, args.max_items, args.full, **run_kwargs)
@@ -641,6 +672,11 @@ def cmd_reset(args: argparse.Namespace) -> int:
                           "(logins and session cookies are not touched).")
         print("Re-run with --yes to confirm.", flush=True)
         return 1
+    busy = _busy(account_id)
+    if busy:
+        ui.err("ingest", f"{' and '.join(busy)} running in a window of its own for "
+                         f"'{account_id}' - let it finish or close that window first")
+        return 3
     _ensure_server_running()
     try:
         req = urllib.request.Request(
@@ -654,6 +690,9 @@ def cmd_reset(args: argparse.Namespace) -> int:
     except Exception as e:
         print(f"reset failed: {e}", file=sys.stderr)
         return 2
+    for job in JOBS:                       # what earlier runs got to no longer holds
+        with contextlib.suppress(Exception):
+            _run_file(account_id, job).unlink()
     ui.ok("ingest", f"deleted the scraped data for '{account_id}' - "
                     "logins and session cookies not touched, no sign-in needed")
     return 0
@@ -929,8 +968,8 @@ def _render_menu(profiles: list[tuple[str, str, bool]], stats: dict) -> None:
     opt("1", "Business / Work account")
     opt("2", "Personal account", "@outlook / @hotmail / @live")
     grp("SCRAPE")
-    opt("3", "Microsoft apps, everything", "own window · Outlook, OneDrive, Teams, …")
-    opt("4", "Microsoft apps, new items only", "own window")
+    opt("3", "Microsoft apps, start over", "own window · downloads everything again")
+    opt("4", "Microsoft apps, carry on", "own window · skips what is saved, gets the rest and new")
     opt("5", "Single app…", "own window")
     opt("s", "Salesforce", "own window · runs beside the Microsoft apps")
     grp("DATA & SETTINGS")
@@ -959,6 +998,13 @@ def _menu_action(choice: str, profiles: list[tuple[str, str, bool]]) -> None:
             return
         argv = ["scrape", company, "--source", "microsoft", "--window"]
         if choice == "3":
+            saved = _ms_count(company)
+            if saved:
+                print(f"  Starts over: opens and downloads all {saved:,} saved Microsoft items again.")
+                print("  To carry on and get only what is missing, use 4.")
+                if input("  Start over anyway? [y/N]: ").strip().lower() not in ("y", "yes"):
+                    ui.info("menu", "nothing started")
+                    return
             argv.insert(4, "--full")
         _start_window(company, "microsoft", JOBS["microsoft"], argv)
 
@@ -1034,16 +1080,34 @@ def _menu_action(choice: str, profiles: list[tuple[str, str, bool]]) -> None:
             ui.info("menu", f"Salesforce is already running in its own window "
                             f"(since {_hhmm(live.get('started'))}) - nothing started")
             return
+        # Carrying on with the records alone is right only once an earlier run
+        # read every list view to the end - else rows it never reached would
+        # never be opened. The run file remembers when that happened.
+        opened, total = _sf_counts(company)
+        lists_at = (_read_run(company, "salesforce") or {}).get("lists_done_at")
+        default = "b" if lists_at and total and opened < total else "a"
+        if lists_at and total:
+            b_hint = f"  — lists read {_hhmm(lists_at)}; {total - opened:,} of {total:,} records left"
+        else:
+            b_hint = "  — once a run has read the lists to the end (a)"
         print("   " + ui.paint("a", ui.GOLD, ui.BOLD)
-              + "  Everything: every record, its files and linked records"
-              + ui.paint("  — carries on where it stopped", ui.DIM))
-        print("   " + ui.paint("b", ui.GOLD, ui.BOLD) + "  Quick test: 10 records")
-        sub = input("  Choose [a/b] [a]: ").strip().lower() or "a"
-        if sub not in ("a", "b"):
+              + "  Everything: read the lists, then open every record, its files and linked records"
+              + ui.paint("  — skips what is already opened", ui.DIM))
+        print("   " + ui.paint("b", ui.GOLD, ui.BOLD)
+              + "  Carry on opening records only, without re-reading the lists"
+              + ui.paint(b_hint, ui.DIM))
+        print("   " + ui.paint("c", ui.GOLD, ui.BOLD) + "  Quick test: 10 records")
+        sub = input(f"  Choose [a/b/c] [{default}]: ").strip().lower() or default
+        if sub not in ("a", "b", "c"):
             ui.warn("menu", "nothing started")
             return
+        if sub == "b" and not total:
+            ui.info("menu", "no Salesforce records saved yet - reading the lists first (a)")
+            sub = "a"
         argv = ["scrape", company, "--source", "salesforce", "--deep", "--window"]
         if sub == "b":
+            argv.insert(5, "--deep-only")
+        elif sub == "c":
             argv += ["--max-items", "10"]
         _start_window(company, "salesforce", "Salesforce", argv)
 

@@ -173,6 +173,11 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
                 if budget is not None:
                     budget -= got
 
+        # Every list view read to the end (no item cap, not skipped): a run
+        # stopped after this can carry on with the records alone.
+        if not ctx.deep_only and ctx.max_items is None and ctx.on_progress is not None:
+            ctx.on_progress("lists_done")
+
         if ctx.deep or ctx.deep_only:
             await _deep_pass(page, ctx, origin, report)
 

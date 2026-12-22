@@ -59,6 +59,10 @@ class ScrapeContext:
     # spot-checking one record against Salesforce without a whole pass.
     deep_match: str = ""
     deep_follow: bool = True
+    # Told of milestones a later run can build on ("lists_done": every list
+    # view read in full), so a stopped run can be carried on without redoing
+    # them. Called with the milestone's name; None when nobody is listening.
+    on_progress: Any = None
 
 
 class IngestClient:
