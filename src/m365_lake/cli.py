@@ -333,7 +333,8 @@ def cmd_reset(args: argparse.Namespace) -> int:
     """Wipe all ingested rows + blobs references for one company (keeps login)."""
     account_id = _slug(args.company)
     if not args.yes:
-        ui.warn("ingest", f"this deletes all items/folders for '{account_id}' from the warehouse.")
+        ui.warn("ingest", f"this deletes everything scraped for '{account_id}' "
+                          "(logins and session cookies are not touched).")
         print("Re-run with --yes to confirm.", flush=True)
         return 1
     _ensure_server_running()
@@ -349,7 +350,8 @@ def cmd_reset(args: argparse.Namespace) -> int:
     except Exception as e:
         print(f"reset failed: {e}", file=sys.stderr)
         return 2
-    ui.ok("ingest", f"reset '{account_id}' (login/storage-state kept)")
+    ui.ok("ingest", f"deleted the scraped data for '{account_id}' - "
+                    "logins and session cookies not touched, no sign-in needed")
     return 0
 
 
@@ -626,6 +628,7 @@ def _render_menu(profiles: list[tuple[str, str, bool]], stats: dict) -> None:
     opt("6", "Open viewer in browser")
     opt("7", "Proxy", "set / check exit IP / clear")
     opt("8", "Logout / wipe")
+    opt("9", "Delete scraped data", "logins & session cookies not touched")
     print()
     opt("0", "Exit")
 
@@ -699,8 +702,31 @@ def _menu_action(choice: str, profiles: list[tuple[str, str, bool]]) -> None:
             if confirm == "YES":
                 main(["logout", "--all", "--wipe"])
 
+    elif choice == "9":
+        if not profiles:
+            ui.warn("menu", "no account yet - nothing to delete")
+            return
+        company = _ask_company(profiles, allow_new=False)
+        if not company:
+            return
+        count = _account_stats().get(company, (0, None))[0]
+        print()
+        print("  " + ui.paint(f"Deletes everything scraped for '{company}'", ui.BOLD)
+              + ui.paint(f"  ({count} items)", ui.DIM))
+        print("    records, folders, file entries and search index, every source;")
+        print("    the next scrape starts from scratch.")
+        print("  " + ui.paint("Not touched:", ui.FG["green"], ui.BOLD)
+              + " logins and session cookies - you stay signed in.")
+        print("  " + ui.paint("This cannot be undone.", ui.FG["red"]))
+        confirm = input("  Type " + ui.paint("DELETE", ui.FG["red"], ui.BOLD)
+                        + " to confirm: ").strip()
+        if confirm == "DELETE":
+            main(["reset", company, "--yes"])
+        else:
+            ui.info("menu", "nothing deleted")
+
     else:
-        ui.warn("menu", "pick a number from 0 to 8")
+        ui.warn("menu", "pick a number from 0 to 9")
 
 
 def cmd_menu(args: argparse.Namespace) -> int:
@@ -712,7 +738,7 @@ def cmd_menu(args: argparse.Namespace) -> int:
         _render_menu(profiles, stats)
 
         try:
-            choice = input("\n  " + ui.paint("❯", ui.GOLD, ui.BOLD) + " Select [0-8]: ").strip().lower()
+            choice = input("\n  " + ui.paint("❯", ui.GOLD, ui.BOLD) + " Select [0-9]: ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             print()
             return 0

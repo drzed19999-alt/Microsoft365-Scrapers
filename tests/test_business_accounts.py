@@ -272,13 +272,63 @@ class BusinessAccountTests(unittest.TestCase):
             ran.append((account_id, full))
             return []
 
-        inputs = iter(["3", "", "0"])  # option 3 (full scrape) -> default [acme] -> 0 (exit)
+        # option 3 (full scrape) -> default [acme] -> Enter (back to menu) -> 0 (exit)
+        inputs = iter(["3", "", "", "0"])
         with patch("builtins.input", side_effect=lambda _p="": next(inputs)), patch.object(
             cli, "_ensure_server_running", lambda: None
         ), patch.object(cli, "_run_sources", fake_run):
             rc = cli.main([])  # no subcommand -> defaults to menu
         self.assertEqual(rc, 0)
         self.assertEqual(ran, [("acme", True)])
+
+    def _menu_delete(self, answers: list[str]):
+        """Drive the menu's option 9 with typed answers; return (reset calls, output)."""
+        import contextlib
+        import io
+        import json as _json
+        from unittest.mock import MagicMock
+
+        save_profile("acme", account_type="work")
+        st = Path(self._tmp.name) / "profiles" / "acme" / "storage_state.json"
+        st.write_text('{"cookies": [{"name": "sid"}]}')
+        posted: list[tuple[str, dict]] = []
+
+        def fake_urlopen(req, timeout=None):
+            posted.append((req.full_url, _json.loads(req.data)))
+            resp = MagicMock()
+            resp.__enter__.return_value = resp
+            return resp
+
+        inputs = iter(answers)
+        out = io.StringIO()
+        with patch("builtins.input", side_effect=lambda _p="": next(inputs)), \
+             patch.object(cli, "_ensure_server_running", lambda: None), \
+             patch.object(cli.urllib.request, "urlopen", fake_urlopen), \
+             contextlib.redirect_stdout(out):
+            rc = cli.main([])
+        self.assertEqual(rc, 0)
+        self.assertEqual(st.read_text(), '{"cookies": [{"name": "sid"}]}', "session cookies touched")
+        return posted, out.getvalue()
+
+    def test_menu_offers_delete_data_that_keeps_logins(self) -> None:
+        _posted, text = self._menu_delete(["0"])
+        self.assertIn("9", text)
+        self.assertIn("Delete scraped data", text)
+        self.assertIn("logins & session cookies not touched", text)
+
+    def test_menu_delete_data_resets_the_company_only(self) -> None:
+        # 9 -> default [acme] -> DELETE -> Enter (back to menu) -> 0 (exit)
+        posted, text = self._menu_delete(["9", "", "DELETE", "", "0"])
+        self.assertEqual([(u.rsplit("/", 1)[-1], b) for u, b in posted],
+                         [("reset", {"account_id": "acme"})])
+        self.assertIn("Not touched:", text)
+        self.assertIn("logins and session cookies - you stay signed in", text)
+        self.assertIn("session cookies not touched, no sign-in needed", text)
+
+    def test_menu_delete_data_needs_the_word(self) -> None:
+        posted, text = self._menu_delete(["9", "", "yes", "", "0"])
+        self.assertEqual(posted, [])
+        self.assertIn("nothing deleted", text)
 
 
 if __name__ == "__main__":
