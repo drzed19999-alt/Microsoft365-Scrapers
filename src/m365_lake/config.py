@@ -312,11 +312,16 @@ def salesforce_cookie_domains(account_id: str) -> list[str]:
     return sorted(found)
 
 
-def salesforce_landing(account_id: str) -> str | None:
-    """Best Lightning landing URL discovered from the session, or None.
+def salesforce_landings(account_id: str) -> list[str]:
+    """Candidate Lightning landing URLs discovered from the session, best first.
+
+    We try more than one because which host actually carries the authenticated
+    `sid` varies by org: on some it's <org>.lightning.force.com, on others only
+    <org>.my.salesforce.com (confirmed on the biodesix tenant). The scraper
+    walks these until one lands in the org instead of a sign-in page.
 
     Each suffix carries a leading dot, so a match guarantees a concrete org
-    label in front of it (biodesix.lightning.force.com), never a bare suffix
+    label in front of it (biodesix.my.salesforce.com), never a bare suffix
     cookie (.force.com) that can't name the org.
     """
     domains = salesforce_cookie_domains(account_id)
@@ -324,15 +329,20 @@ def salesforce_landing(account_id: str) -> str | None:
     def first_with(suffix: str) -> str | None:
         return next((d for d in domains if d.endswith(suffix)), None)
 
+    out: list[str] = []
     lightning = first_with(_SF_LIGHTNING_SUFFIX)
     if lightning:
-        return f"https://{lightning}/lightning/page/home"
+        out.append(f"https://{lightning}/lightning/page/home")
     mydomain = first_with(_SF_MYDOMAIN_SUFFIX)
     if mydomain:
-        # <org>.my.salesforce.com redirects into Lightning on its own.
-        return f"https://{mydomain}/"
-    other = first_with(".salesforce.com") or first_with(".force.com")
-    return f"https://{other}/" if other else None
+        # <org>.my.salesforce.com serves Lightning directly or redirects to it.
+        out.append(f"https://{mydomain}/lightning/page/home")
+        out.append(f"https://{mydomain}/")
+    if not out:
+        other = first_with(".salesforce.com") or first_with(".force.com")
+        if other:
+            out.append(f"https://{other}/")
+    return out
 
 
 PROXY_BYPASS = "127.0.0.1,localhost,::1"

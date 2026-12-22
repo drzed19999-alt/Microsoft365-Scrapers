@@ -18,7 +18,7 @@ import contextlib
 import logging
 
 from m365_lake import log_ui as ui
-from m365_lake.config import paths, salesforce_cookie_domains, salesforce_landing
+from m365_lake.config import paths, salesforce_cookie_domains, salesforce_landings
 
 from .base import ScrapeContext, ScrapeReport
 
@@ -61,8 +61,8 @@ async def _dump(page, account_id: str, label: str) -> str:
 async def scrape(ctx: ScrapeContext) -> ScrapeReport:
     report = ScrapeReport(source=SOURCE)
 
-    landing = salesforce_landing(ctx.account_id)
-    if not landing:
+    landings = salesforce_landings(ctx.account_id)
+    if not landings:
         found = salesforce_cookie_domains(ctx.account_id)
         if found:
             msg = (
@@ -81,25 +81,33 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
         report.errors.append(f"salesforce_no_session: {msg}")
         return report
 
-    ui.info(SOURCE, f"Salesforce session found; org: {landing.split('/')[2]}")
+    ui.info(SOURCE, f"Salesforce session found; org: {landings[0].split('/')[2]}")
     page = await ctx.browser.new_page()
     try:
         # Plain goto with our own detection — goto_or_fail only knows Microsoft
         # sign-in hosts, and we want to capture whatever we land on (a login
-        # page included) so it can be diagnosed from the dump.
-        ui.step(SOURCE, f"opening {landing}")
-        try:
-            await page.goto(landing, wait_until="domcontentloaded", timeout=60_000)
-        except Exception as e:
-            ui.warn(SOURCE, f"  ↳ navigation error: {e}")
-        await page.wait_for_timeout(6000)  # let the Lightning SPA paint
+        # page included) so it can be diagnosed from the dump. Walk the landing
+        # candidates until one lands in the org rather than on a sign-in page.
+        reached = False
+        for landing in landings:
+            ui.step(SOURCE, f"opening {landing}")
+            try:
+                await page.goto(landing, wait_until="domcontentloaded", timeout=60_000)
+            except Exception as e:
+                ui.warn(SOURCE, f"  ↳ navigation error: {e}")
+                continue
+            await page.wait_for_timeout(6000)  # let the Lightning SPA paint
+            if not _looks_like_login(page.url):
+                reached = True
+                break
+            ui.warn(SOURCE, f"  ↳ bounced to sign-in from {landing.split('//')[1].split('/')[0]}")
 
-        if _looks_like_login(page.url):
+        if not reached:
             await _dump(page, ctx.account_id, "login")
             msg = (
-                f"redirected to sign-in ({page.url.split('?')[0]}). The Salesforce "
-                "session didn't carry. Open Salesforce via the SSO tile in the "
-                "bridged browser, then re-send the bridge."
+                f"every landing bounced to sign-in (last: {page.url.split('?')[0]}). "
+                "The Salesforce session didn't carry. Open Salesforce via the SSO "
+                "tile in the bridged browser, then re-send the bridge."
             )
             ui.warn(SOURCE, msg)
             report.errors.append(f"salesforce_login_redirect: {msg}")
@@ -108,7 +116,9 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
         ui.ok(SOURCE, f"in the org at {page.url.split('?')[0]}")
         dumped = [await _dump(page, ctx.account_id, "home")]
 
-        origin = "/".join(landing.split("/")[:3])  # https://<org>.lightning.force.com
+        # Build list-view URLs from where we ACTUALLY landed (my.salesforce.com
+        # often redirects to the lightning host), not the candidate we requested.
+        origin = "/".join(page.url.split("/")[:3])
         for obj in _LIST_OBJECTS:
             url = f"{origin}/lightning/o/{obj}/list?filterName=__Recent"
             ui.step(SOURCE, f"opening {obj} list view")
