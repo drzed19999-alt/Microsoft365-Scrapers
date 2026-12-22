@@ -715,7 +715,13 @@ async def _org_tabs(page, ctx) -> tuple[list[str], dict[str, str], dict[str, int
 
 _LAYOUT_COUNT_JS = r"""() => {
 """ + _DQA_JS + r"""
-  return _dqa(document, 'records-record-layout-item').length;
+  const lwc = _dqa(document, 'records-record-layout-item').length;
+  if (lwc) return lwc;
+  // User and Event pages use the older layout: the same .test-id__field-label
+  // markers, but in the page itself rather than inside shadow roots (pinned
+  // with sf_diag_record.py --object User / Event). A plain querySelectorAll
+  // sees only those - the newer layout's labels are all behind shadow roots.
+  return document.querySelectorAll('.test-id__field-label').length;
 }"""
 
 _ARTICLE_COUNT_JS = r"""() => {
@@ -732,7 +738,8 @@ _SCROLL_CARD_JS = r"""(i) => {
 # One evaluate per record: sections + fields, related lists, attached documents.
 _RECORD_JS = r"""() => {
 """ + _DQA_JS + _DEEP_TEXT_JS + r"""
-  const sections = _dqa(document, 'records-record-layout-section').map(sec => {
+  let layout = 'lwc';
+  let sections = _dqa(document, 'records-record-layout-section').map(sec => {
     const h = _dqa(sec, 'h3')[0] || _dqa(sec, 'h2')[0];
     return {
       title: h ? _deepText(h).slice(0, 80) : '',
@@ -743,6 +750,11 @@ _RECORD_JS = r"""() => {
       }).filter(p => p[0]),
     };
   });
+  if (!sections.some(sec => sec.fields.length)) {
+    const older = _olderLayout();
+    if (older.length) { sections = older; layout = 'aura'; }
+    else layout = '';
+  }
 
   // A genuine related list's header ends in "(N)" or "(3+)". The hover preview
   // panels Lightning nests in the page never do, which is what separates them.
@@ -768,7 +780,58 @@ _RECORD_JS = r"""() => {
                 rows: rows.slice(0, 50), viewAll: viewAll});
   }
 
-  return {sections: sections, lists: lists, docs: _docs()};
+  return {sections: sections, lists: lists, docs: _docs(), layout: layout};
+
+  // The older layout (User, Event): each field is a .slds-form-element holding
+  // a .test-id__field-label and a .test-id__field-value, laid out two to a row
+  // with empty spacer cells. Pair each label with the value in its own box -
+  // the nearest ancestor holding a value and no second label.
+  function _olderLayout() {
+    const order = [], bySec = new Map(), seen = new Set();
+    for (const l of _dqa(document, '.test-id__field-label')) {
+      const label = _deepText(l);
+      if (!label || seen.has(label)) continue;          // spacer cell, or a repeat
+      let box = null;
+      for (let n = _up(l), i = 0; n && n.nodeType === 1 && i < 8; n = _up(n), i++) {
+        if (_dqa(n, '.test-id__field-label').length > 1) break;
+        if (_dqa(n, '.test-id__field-value').length) { box = n; break; }
+      }
+      if (!box) continue;
+      seen.add(label);
+      const title = _sectionOf(box);
+      if (!bySec.has(title)) { bySec.set(title, []); order.push(title); }
+      bySec.get(title).push([label, _valueOf(_dqa(box, '.test-id__field-value')[0])]);
+    }
+    return order.map(t => ({title: t, fields: bySec.get(t)}));
+  }
+  function _up(n) {
+    const p = n.parentNode;
+    return p && p.nodeType === 11 ? p.host : p;
+  }
+  // The section a field sits in ("About", "Calendar Details", "System
+  // Information"): the nearest .slds-section around it. None found: Details.
+  function _sectionOf(box) {
+    for (let n = _up(box), i = 0; n && n.nodeType === 1 && i < 16; n = _up(n), i++) {
+      if (!n.classList || !n.classList.contains('slds-section')) continue;
+      const h = _dqa(n, '.slds-section__title')[0] || _dqa(n, 'h3')[0];
+      const t = h ? _deepText(h).slice(0, 80) : '';
+      if (t) return t;
+    }
+    return 'Details';
+  }
+  // A checkbox has no text of its own: read the box's state, or its image.
+  function _valueOf(v) {
+    if (!v) return '';
+    const t = _deepText(v);
+    if (t) return t;
+    const cb = _dqa(v, 'input[type="checkbox"]')[0];
+    if (cb) return cb.checked ? 'True' : 'False';
+    const img = _dqa(v, 'img[alt]')[0];
+    const alt = img ? (img.getAttribute('alt') || '').trim().toLowerCase() : '';
+    if (alt === 'true' || alt === 'checked') return 'True';
+    if (alt === 'false' || alt === 'not checked') return 'False';
+    return '';
+  }
 
   function _docs() {
     const out = []; const seen = new Set();
@@ -778,6 +841,20 @@ _RECORD_JS = r"""() => {
     }
     return out;
   }
+}"""
+
+# Event pages put their related lists behind a "Related" tab beside "Details",
+# rendered only once it is chosen. Tabs are role="tab" in both layouts.
+_RELATED_TAB_JS = r"""() => {
+""" + _DQA_JS + _DEEP_TEXT_JS + r"""
+  for (const t of _dqa(document, '[role="tab"]')) {
+    const name = (_deepText(t) || t.getAttribute('title') || '').trim().toLowerCase();
+    if (name !== 'related') continue;
+    if (t.getAttribute('aria-selected') === 'true') return 'open';
+    t.click();
+    return 'clicked';
+  }
+  return '';
 }"""
 
 # Same document sweep, for the attachments "View All" page.
@@ -803,11 +880,33 @@ def _clean_value(label: str, value: str) -> str:
     for noise in _VALUE_NOISE:
         v = v.replace(noise, "")
     v = re.sub(r"\s+", " ", v).strip()
+    # The pencil button beside an editable field reads "Edit <label>".
+    tail = f"Edit {label}"
+    if v == tail:
+        return ""
+    if v.endswith(" " + tail):
+        v = v[: -len(tail) - 1].rstrip()
     # A checkbox renders as "True <its own label>" / "False <its own label>".
     for flag in ("True", "False"):
         if v == f"{flag} {label}".strip() or v == flag:
             return flag
     return re.sub(r"\s+,", ",", v).strip(" ,")
+
+
+# Bump when the record reader learns a page it could not read before: every
+# record an older reader opened and got no fields from is then opened again.
+# 2 = the older (Aura) layout of User and Event pages.
+_READER = 2
+
+
+def _read_again(meta: dict) -> bool:
+    """Opened before the reader knew its page's layout, and no fields came of it."""
+    if not meta.get("deep") or meta.get("fields"):
+        return False
+    try:
+        return int(meta.get("reader") or 1) < _READER
+    except (TypeError, ValueError):
+        return True
 
 
 def _records_to_deepen(account_id: str, redo: bool,
@@ -839,7 +938,7 @@ def _records_to_deepen(account_id: str, redo: bool,
             meta = json.loads(meta_json or "{}")
         except Exception:
             meta = {}
-        if meta.get("deep") and not redo:
+        if meta.get("deep") and not redo and not _read_again(meta):
             continue
         obj = meta.get("object") or folder_id or ""
         if objects and obj.lower() not in objects:
@@ -1044,6 +1143,23 @@ async def _scrape_record(page, ctx, origin: str, file_host: str, rec, report,
 
     data = await page.evaluate(_RECORD_JS)
 
+    # No related lists on the page: they may be behind a "Related" tab (Event
+    # pages). Choose it, let its cards load, and take the lists and files from
+    # there - the fields were already read from Details.
+    if not data.get("lists"):
+        if await page.evaluate(_RELATED_TAB_JS) == "clicked":
+            for _ in range(15):
+                await page.wait_for_timeout(300)
+                if await page.evaluate(_ARTICLE_COUNT_JS) > ncards:
+                    break
+            for i in range(min(await page.evaluate(_ARTICLE_COUNT_JS), 30)):
+                await page.evaluate(_SCROLL_CARD_JS, i)
+                await page.wait_for_timeout(120)
+            await page.wait_for_timeout(700)
+            more = await page.evaluate(_RECORD_JS) or {}
+            data["lists"] = more.get("lists") or []
+            data["docs"] = (data.get("docs") or []) + (more.get("docs") or [])
+
     docs = {doc_id: title for title, doc_id in data.get("docs", [])}
     # The card shows only the first few files; the rest are behind View All.
     # Most records have none, so this extra load is rare and buys completeness.
@@ -1125,6 +1241,8 @@ async def _scrape_record(page, ctx, origin: str, file_host: str, rec, report,
             # False when the page had no field layout we know how to read, so
             # these can be found and redone once that page type is pinned.
             "layout_read": bool(layout),
+            "layout": data.get("layout") or "",
+            "reader": _READER,
         },
     })
     report.items_updated += 1
@@ -1183,6 +1301,9 @@ async def _deep_pass(page, ctx, origin: str, report) -> None:
         if ctx.max_items:
             pending = pending[: ctx.max_items]
         scope = f" [{', '.join(ctx.deep_objects)}]" if ctx.deep_objects else ""
+        again = sum(1 for r in pending if _read_again(r[4]))
+        if again:
+            scope += f", {again} of them saved earlier without fields"
         if match:
             scope += f" matching {ctx.deep_match!r}"
         ui.step(SOURCE, f"record detail: opening {len(pending)} record(s){scope}")

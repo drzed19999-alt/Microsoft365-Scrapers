@@ -24,7 +24,9 @@ import sys
 
 from m365_lake.browser import BrowserSession
 from m365_lake.config import paths, salesforce_landings
-from m365_lake.scrapers.salesforce import _DEEP_TEXT_JS, _DQA_JS, _looks_like_login
+from m365_lake.scrapers.salesforce import (_ARTICLE_COUNT_JS, _DEEP_TEXT_JS, _DQA_JS,
+                                          _LAYOUT_COUNT_JS, _RECORD_JS, _RELATED_TAB_JS,
+                                          _clean_value, _looks_like_login)
 
 ACCOUNT = "biodesix"
 
@@ -155,6 +157,47 @@ TEXT_JS = r"""(name) => {
   const t = _deepText(document.body);
   const i = name ? t.indexOf(name) : -1;
   return {title: document.title, sample: t.slice(i > 0 ? i : 0, (i > 0 ? i : 0) + 1600)};
+}"""
+
+# Where a field sits: the ancestors of the first labelled field, tag + classes.
+# The section a field belongs to is read from these, so this pins it.
+CHAIN_JS = r"""() => {
+""" + _DQA_JS + _DEEP_TEXT_JS + r"""
+  const l = _dqa(document, '.test-id__field-label').find(x => _deepText(x));
+  if (!l) return [];
+  const out = [];
+  for (let n = l, i = 0; n && n.nodeType === 1 && i < 16; i++) {
+    const cls = typeof n.className === 'string' ? n.className : '';
+    const h = n.querySelector ? n.querySelector(':scope > h3, :scope > h2, :scope > .slds-section__title') : null;
+    out.push(n.tagName.toLowerCase() + (cls ? '.' + cls.trim().split(/\s+/).slice(0, 4).join('.') : '')
+             + (h ? '   <- heading: ' + _deepText(h).slice(0, 40) : ''));
+    const p = n.parentNode;
+    n = p && p.nodeType === 11 ? p.host : p;
+  }
+  return out;
+}"""
+
+# Fields with no text (checkboxes, blank lookups): their markup, to read them.
+EMPTY_JS = r"""() => {
+""" + _DQA_JS + _DEEP_TEXT_JS + r"""
+  const out = [];
+  for (const v of _dqa(document, '.test-id__field-value')) {
+    if (_deepText(v)) continue;
+    let n = v, lab = '';
+    for (let i = 0; n && i < 6 && !lab; i++) {
+      const l = n.querySelector && n.querySelector('.test-id__field-label');
+      if (l) lab = _deepText(l);
+      n = n.parentNode;
+    }
+    out.push([lab, v.outerHTML.replace(/\s+/g, ' ').slice(0, 260)]);
+  }
+  return out.slice(0, 8);
+}"""
+
+TABS_JS = r"""() => {
+""" + _DQA_JS + _DEEP_TEXT_JS + r"""
+  return _dqa(document, '[role="tab"]').map(t => [_deepText(t).slice(0, 30),
+    t.getAttribute('aria-selected') || '', t.tagName.toLowerCase()]);
 }"""
 
 CANDIDATES = [
@@ -338,6 +381,39 @@ async def main() -> int:
             print(f"\n  {r['title']}   ({r['links']} record links)")
             for text, href in r["anchors"]:
                 print(f"      {text!r:46} {href}")
+
+        print("\n=== tabs on the page ===")
+        for text, sel, tag in await page.evaluate(TABS_JS):
+            print(f"  {'*' if sel == 'true' else ' '} {text!r:32} <{tag}>")
+
+        print("\n=== ancestors of the first field (section lookup) ===")
+        for line in await page.evaluate(CHAIN_JS):
+            print(f"  {line}")
+
+        print("\n=== fields with no text ===")
+        for lab, html in await page.evaluate(EMPTY_JS):
+            print(f"  {lab!r:34} {html}")
+
+        # What the scraper itself reads from this page - the real scripts.
+        print("\n=== WHAT THE SCRAPER READS (its own scripts) ===")
+        print(f"  layout markers: {await page.evaluate(_LAYOUT_COUNT_JS)}")
+        data = await page.evaluate(_RECORD_JS)
+        print(f"  layout: {data.get('layout')!r}")
+        for sec in data.get("sections") or []:
+            print(f"  ## {sec['title']}")
+            for lab, val in sec["fields"]:
+                print(f"     {lab:<30} = {_clean_value(lab, val)!r}")
+        print(f"  related lists: {[l['name'] for l in data.get('lists') or []]}")
+        if not data.get("lists"):
+            tab = await page.evaluate(_RELATED_TAB_JS)
+            print(f"  Related tab: {tab or 'none on the page'}")
+            if tab == "clicked":
+                before = await page.evaluate(_ARTICLE_COUNT_JS)
+                await page.wait_for_timeout(5000)
+                after = await page.evaluate(_ARTICLE_COUNT_JS)
+                more = await page.evaluate(_RECORD_JS)
+                print(f"  cards {before} -> {after}; lists now: "
+                      f"{[(l['name'], l['count'], len(l['rows'])) for l in more.get('lists') or []]}")
 
         census = await page.evaluate(CENSUS_JS)
         print(f"\n=== custom elements on the page ({len(census)} kinds, most frequent first) ===")
