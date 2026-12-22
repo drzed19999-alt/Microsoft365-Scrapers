@@ -869,7 +869,7 @@ _DOCS_JS = r"""() => {
 }"""
 
 # Lightning glues its affordances into the value text: an owner reads
-# "Elicia Sanseverino Preview Change Owner", a checkbox "False KOL".
+# "Jane Doe Preview Change Owner", a checkbox "False KOL".
 _VALUE_NOISE = (" Change Owner", " Change Record Type",
                 " Preview", " Show Actions", " Show actions")
 

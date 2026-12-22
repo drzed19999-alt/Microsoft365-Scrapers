@@ -8,7 +8,7 @@ and the document from
 Both are tried here with the browser's own session, reporting status, type,
 filename and size. Nothing is written to disk.
 
-  ...\python.exe sf_diag_file.py "Shobha Iyengar"
+  ...\python.exe sf_diag_file.py "Jane Example"
 """
 from __future__ import annotations
 

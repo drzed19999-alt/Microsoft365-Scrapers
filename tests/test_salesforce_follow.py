@@ -55,9 +55,9 @@ PARENT = {
             _row("New Contact", "/lightning/r/003BBBBBBBBBBBBBBB/view"),
             _row("New Contact again", "/lightning/r/003BBBBBBBBBBBBBBB/view")]},
         {"name": "Users in Assigned Territories", "rows": [
-            _row("Brittany Sharp", "/lightning/r/User/005CCCCCCCCCCCCCCC/view")]},
+            _row("Jordan Lee", "/lightning/r/User/005CCCCCCCCCCCCCCC/view")]},
         {"name": "Notes & Attachments", "rows": [
-            _row("Phx Portal Form", "/lightning/r/ContentDocument/069DDDDDDDDDDDDDDD/view"),
+            _row("Intake Form", "/lightning/r/ContentDocument/069DDDDDDDDDDDDDDD/view"),
             _row("Bare file id", "/lightning/r/069EEEEEEEEEEEEEEE/view")]},
     ],
 }
@@ -79,7 +79,7 @@ class LinkedRecordsTests(unittest.TestCase):
         got = {r[0]: r for r in refs}
         self.assertEqual(set(got), {"003BBBBBBBBBBBBBBB", "005CCCCCCCCCCCCCCC"})
         self.assertEqual(got["005CCCCCCCCCCCCCCC"][1:4],
-                         ("Brittany Sharp", "User", "/lightning/r/User/005CCCCCCCCCCCCCCC/view"))
+                         ("Jordan Lee", "User", "/lightning/r/User/005CCCCCCCCCCCCCCC/view"))
         # no object in the link: left blank, read from the page once it opens
         self.assertEqual(got["003BBBBBBBBBBBBBBB"][2], "")
         self.assertEqual(got["003BBBBBBBBBBBBBBB"][4], {"followed_from": "001P"})
@@ -178,13 +178,13 @@ class FakeRecordPage:
 class FollowedRecordTests(unittest.TestCase):
     def test_object_comes_from_the_page_and_gets_its_own_folder(self) -> None:
         page = FakeRecordPage(f"{ORG}/lightning/r/User/005CCCCCCCCCCCCCCC/view", {
-            "sections": [{"title": "About", "fields": [["Name", "Brittany Sharp"],
+            "sections": [{"title": "About", "fields": [["Name", "Jordan Lee"],
                                                         ["Email", "b@example.invalid"]]}],
             "lists": [], "docs": []})
         ingest = SimpleNamespace(post_item=AsyncMock(), post_folder=AsyncMock())
         ctx = SimpleNamespace(account_id="acme", display_name="acme", ingest=ingest)
         folders = {"Account"}
-        rec = ("005CCCCCCCCCCCCCCC", "Brittany Sharp", "",
+        rec = ("005CCCCCCCCCCCCCCC", "Jordan Lee", "",
                "/lightning/r/005CCCCCCCCCCCCCCC/view", {"followed_from": "001P"})
         asyncio.run(sf._scrape_record(page, ctx, ORG, "", rec,
                                       ScrapeReport(source="salesforce"), folders))
@@ -193,7 +193,7 @@ class FollowedRecordTests(unittest.TestCase):
         self.assertEqual((folder["folder_id"], folder["full_path"]), ("User", "90 User"))
         self.assertIn("User", folders)
         item = ingest.post_item.await_args.args[0]
-        self.assertEqual((item["folder_id"], item["subject"]), ("User", "Brittany Sharp"))
+        self.assertEqual((item["folder_id"], item["subject"]), ("User", "Jordan Lee"))
         meta = item["raw_meta"]
         self.assertEqual(meta["object"], "User")
         self.assertEqual(meta["followed_from"], "001P")
@@ -243,8 +243,8 @@ class ListCellTests(unittest.TestCase):
     def test_inline_edit_label_is_not_a_value(self) -> None:
         c = sf._clean_cell
         self.assertEqual(c("Phone", "Edit Phone"), "")
-        self.assertEqual(c("Phone", "602-544-2273 Edit Phone"), "602-544-2273")
-        self.assertEqual(c("Fax", "(817) 423-5122"), "(817) 423-5122")
+        self.assertEqual(c("Phone", "555-010-2273 Edit Phone"), "555-010-2273")
+        self.assertEqual(c("Fax", "(555) 010-5122"), "(555) 010-5122")
         self.assertEqual(c("Fax", "Edit Phone"), "Edit Phone")        # another column's label
 
 
@@ -252,13 +252,13 @@ class DownloadKeepsDocumentIdTests(unittest.TestCase):
     def test_source_url_carries_the_069_id(self) -> None:
         resp = SimpleNamespace(
             status=200, body=AsyncMock(return_value=b"%PDF-1.7 data"),
-            headers={"content-disposition": 'attachment; filename="Phx Portal Form.pdf"',
+            headers={"content-disposition": 'attachment; filename="Intake Form.pdf"',
                      "content-type": "application/pdf; charset=binary"})
         page = SimpleNamespace(context=SimpleNamespace(
             request=SimpleNamespace(get=AsyncMock(return_value=resp))))
         got = asyncio.run(sf._download_doc(page, "https://acme.file.force.com",
                                            "069DDDDDDDDDDDDDDD"))
-        self.assertEqual(got["filename"], "Phx Portal Form.pdf")
+        self.assertEqual(got["filename"], "Intake Form.pdf")
         self.assertEqual(got["content_type"], "application/pdf")
         self.assertIn("069DDDDDDDDDDDDDDD", got["source_url"])
 

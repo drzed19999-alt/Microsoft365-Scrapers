@@ -9,7 +9,7 @@ them, and dumps the page so the rest can be pinned by eye.
 Run on the box:
   & "$env:USERPROFILE\Microsoft365-Scrapers\.venv\Scripts\python.exe" \
       "$env:USERPROFILE\Microsoft365-Scrapers\sf_diag_record.py"
-  ... sf_diag_record.py "Iyengar"        # a stored record by name
+  ... sf_diag_record.py "Example"        # a stored record by name
   ... sf_diag_record.py --object User    # the first stored record of an object
 
 For a page whose fields the scraper cannot read (User, Event), the census of

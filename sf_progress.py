@@ -4,7 +4,7 @@ Reads the lake read-only: progress per object, then one scraped record in full
 so the stored detail can be eyed against Salesforce itself.
 
   ...\python.exe sf_progress.py              # progress + newest deep record
-  ...\python.exe sf_progress.py "Iyengar"    # progress + that record
+  ...\python.exe sf_progress.py "Example"    # progress + that record
 """
 from __future__ import annotations
 
