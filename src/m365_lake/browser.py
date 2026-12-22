@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import subprocess
+import time
 from pathlib import Path
 from types import TracebackType
 from typing import Any
@@ -31,6 +33,64 @@ from m365_lake.config import (
 )
 
 log = logging.getLogger("m365_lake.browser")
+
+
+def _key(cookie: dict) -> tuple:
+    return (cookie.get("name"), cookie.get("domain"), cookie.get("path"))
+
+
+def merge_storage_state(base: dict, ours: dict, theirs: dict) -> dict:
+    """This run's cookie changes, laid over the saved file as it is now.
+
+    base   - the cookies as this run loaded them
+    ours   - the cookies this run holds at the end
+    theirs - the file at the end; another run, or a fresh session sent from
+             the Edge extension, may have rewritten it meanwhile
+
+    Writing `ours` whole would put back cookies loaded hours ago over newer
+    ones: a two-day Salesforce run would undo a Microsoft sign-in made while
+    it ran. So only what this run set, changed or dropped is applied.
+    """
+    def merge(b: dict, o: dict, t: dict) -> list:
+        out = dict(t)
+        for k, v in o.items():
+            if b.get(k) != v:                   # set or changed during this run
+                out[k] = v
+        for k, v in b.items():
+            if k not in o and out.get(k) == v:  # dropped by this run, untouched since
+                out.pop(k)
+        return list(out.values())
+
+    def by(items, key):
+        return {key(x): x for x in items or []}
+
+    origin = lambda x: x.get("origin")  # noqa: E731
+    return {
+        "cookies": merge(by(base.get("cookies"), _key), by(ours.get("cookies"), _key),
+                         by(theirs.get("cookies"), _key)),
+        "origins": merge(by(base.get("origins"), origin), by(ours.get("origins"), origin),
+                         by(theirs.get("origins"), origin)),
+    }
+
+
+def save_storage_state(path: Path, base: dict, ours: dict) -> None:
+    """Merge this run's cookies into the file and replace it in one step."""
+    try:
+        theirs = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    except Exception:
+        theirs = {}
+    merged = merge_storage_state(base, ours, theirs)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(merged), encoding="utf-8")
+    for attempt in range(5):        # another process may be reading it right now
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            time.sleep(0.2 * (attempt + 1))
+    path.write_text(json.dumps(merged), encoding="utf-8")
+    with contextlib.suppress(Exception):
+        tmp.unlink()
 
 
 async def _launch_browser(pw, launch_kwargs: dict):
@@ -165,6 +225,11 @@ class BrowserSession:
             locale=BROWSER_LOCALE,
             accept_downloads=True,
         )
+        # What this run started from, in Playwright's own form, so that at the
+        # end only the cookies this run changed are written back.
+        self._base_state = {}
+        with contextlib.suppress(Exception):
+            self._base_state = await self._context.storage_state()
         return self
 
     async def __aexit__(
@@ -175,9 +240,9 @@ class BrowserSession:
     ) -> None:
         if self._context is not None:
             with contextlib.suppress(Exception):
-                await self._context.storage_state(
-                    path=str(paths().storage_state(self.account_id))
-                )
+                save_storage_state(paths().storage_state(self.account_id),
+                                   getattr(self, "_base_state", {}),
+                                   await self._context.storage_state())
             await self._context.close()
         if self._browser is not None:
             await self._browser.close()

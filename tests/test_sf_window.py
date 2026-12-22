@@ -1,0 +1,264 @@
+"""Salesforce in its own window, beside the other scrapes.
+
+Covers what makes running two scrapes at once safe: a run writes back only the
+cookies it changed (so a long run cannot undo a newer sign-in), no second
+Salesforce run starts while one is going, and the menu starts the window,
+shows its state and refuses to delete data under it.
+
+Runnable with `pytest` or `python -m unittest`.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from m365_lake import browser as b_mod
+from m365_lake import cli
+from m365_lake.config import paths, save_profile
+from m365_lake.scrapers.base import ScrapeReport
+
+
+def _c(name, value, domain=".example.com"):
+    return {"name": name, "value": value, "domain": domain, "path": "/", "expires": -1,
+            "httpOnly": False, "secure": True, "sameSite": "Lax"}
+
+
+class MergeTests(unittest.TestCase):
+    def test_newer_sign_in_survives_a_long_run(self) -> None:
+        base = {"cookies": [_c("ms", "old", ".microsoft.com"), _c("sid", "1", ".salesforce.com")]}
+        ours = {"cookies": [_c("ms", "old", ".microsoft.com"), _c("sid", "2", ".salesforce.com")]}
+        theirs = {"cookies": [_c("ms", "NEW", ".microsoft.com"), _c("sid", "1", ".salesforce.com"),
+                              _c("bridge", "x", ".office.com")]}
+        got = {c["name"]: c["value"] for c in b_mod.merge_storage_state(base, ours, theirs)["cookies"]}
+        self.assertEqual(got, {"ms": "NEW", "sid": "2", "bridge": "x"})
+
+    def test_drop_applies_only_if_untouched_since(self) -> None:
+        base = {"cookies": [_c("a", "1"), _c("b", "1")]}
+        ours = {"cookies": []}
+        theirs = {"cookies": [_c("a", "1"), _c("b", "CHANGED")]}
+        got = {c["name"]: c["value"] for c in b_mod.merge_storage_state(base, ours, theirs)["cookies"]}
+        self.assertEqual(got, {"b": "CHANGED"})
+
+    def test_origins_merge_the_same_way(self) -> None:
+        o = lambda origin, v: {"origin": origin, "localStorage": [{"name": "k", "value": v}]}  # noqa: E731
+        got = b_mod.merge_storage_state({"origins": [o("https://a", "1")]},
+                                        {"origins": [o("https://a", "2")]},
+                                        {"origins": [o("https://a", "1"), o("https://b", "9")]})
+        self.assertEqual(sorted((x["origin"], x["localStorage"][0]["value"]) for x in got["origins"]),
+                         [("https://a", "2"), ("https://b", "9")])
+
+
+class SessionSaveTests(unittest.TestCase):
+    """A real browser: a cookie rewritten on disk mid-run is not put back on exit."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._prev = os.environ.get("M365_LAKE_HOME")
+        os.environ["M365_LAKE_HOME"] = self._tmp.name
+
+    def tearDown(self) -> None:
+        if self._prev is None:
+            os.environ.pop("M365_LAKE_HOME", None)
+        else:
+            os.environ["M365_LAKE_HOME"] = self._prev
+        self._tmp.cleanup()
+
+    def test_session_writes_back_only_its_changes(self) -> None:
+        state = paths().storage_state("acme")
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text(json.dumps({"cookies": [_c("ms", "old"), _c("sid", "1")], "origins": []}))
+
+        async def run():
+            async with b_mod.BrowserSession("acme", headless=True) as s:
+                # Meanwhile the Edge extension sends a fresh sign-in.
+                state.write_text(json.dumps({"cookies": [_c("ms", "NEW"), _c("sid", "1"),
+                                                         _c("bridge", "x")], "origins": []}))
+                await s.context.add_cookies([{**_c("sid", "2"), "expires": -1}])
+
+        asyncio.run(run())
+        got = {c["name"]: c["value"] for c in json.loads(state.read_text())["cookies"]}
+        self.assertEqual(got, {"ms": "NEW", "sid": "2", "bridge": "x"})
+        self.assertEqual([p.name for p in state.parent.glob("*.tmp")], [])
+
+
+class _Home(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._prev = os.environ.get("M365_LAKE_HOME")
+        os.environ["M365_LAKE_HOME"] = self._tmp.name
+        save_profile("acme", account_type="work")
+        st = Path(self._tmp.name) / "profiles" / "acme" / "storage_state.json"
+        st.write_text("{}")
+
+    def tearDown(self) -> None:
+        if self._prev is None:
+            os.environ.pop("M365_LAKE_HOME", None)
+        else:
+            os.environ["M365_LAKE_HOME"] = self._prev
+        self._tmp.cleanup()
+
+    def _other_python(self) -> int:
+        """A live Python process that is not this one - another window's scraper."""
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(proc.kill)
+        return proc.pid
+
+    def _dead_pid(self) -> int:
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait()
+        return proc.pid
+
+
+class LiveRunTests(_Home):
+    def test_pid_alive(self) -> None:
+        self.assertTrue(cli._pid_alive(os.getpid()))
+        self.assertTrue(cli._pid_alive(self._other_python()))
+        self.assertFalse(cli._pid_alive(self._dead_pid()))
+        self.assertFalse(cli._pid_alive(None))
+
+    def test_live_run(self) -> None:
+        cli._write_run("acme", {"status": "running", "pid": self._other_python()})
+        self.assertIsNotNone(cli._live_run("acme"))
+        cli._write_run("acme", {"status": "running", "pid": self._dead_pid()})
+        self.assertIsNone(cli._live_run("acme"))
+        cli._write_run("acme", {"status": "finished", "pid": self._other_python()})
+        self.assertIsNone(cli._live_run("acme"))
+
+    def test_window_scraper_does_not_mistake_its_launcher(self) -> None:
+        # The menu records the pid it started: in a venv, the scraper's parent.
+        cli._write_run("acme", {"status": "starting", "pid": os.getppid(), "window": True})
+        self.assertIsNone(cli._live_run("acme"))
+
+
+class ScrapeGuardTests(_Home):
+    def _scrape(self, source: str, reports=None, boom=None):
+        seen = {}
+
+        async def fake_run(account_id, display, sources, max_items, full, **kw):
+            seen["sources"] = list(sources)
+            seen["during"] = cli._read_run("acme")
+            if boom:
+                raise boom
+            return reports or []
+
+        with patch.object(cli, "_ensure_server_running", lambda: None), \
+             patch.object(cli, "_run_sources", fake_run), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = cli.main(["scrape", "acme", "--source", source])
+        return rc, seen
+
+    def test_no_second_salesforce_run(self) -> None:
+        cli._write_run("acme", {"status": "running", "pid": self._other_python(), "window": True})
+        rc, seen = self._scrape("salesforce")
+        self.assertEqual(rc, 3)
+        self.assertNotIn("sources", seen)
+
+    def test_full_pull_leaves_salesforce_to_its_window(self) -> None:
+        cli._write_run("acme", {"status": "running", "pid": self._other_python(), "window": True})
+        _rc, seen = self._scrape("all")
+        self.assertIn("outlook", seen["sources"])
+        self.assertNotIn("salesforce", seen["sources"])
+
+    def test_run_file_while_running_and_after(self) -> None:
+        rep = ScrapeReport(source="salesforce")
+        rep.items_new, rep.attachments = 3, 2
+        rc, seen = self._scrape("salesforce", reports=[rep])
+        self.assertEqual(rc, 0)
+        self.assertEqual((seen["during"]["status"], seen["during"]["pid"]), ("running", os.getpid()))
+        done = cli._read_run("acme")
+        self.assertEqual(done["status"], "finished")
+        self.assertEqual(done["result"], {"new": 3, "updated": 0, "files": 2, "errors": 0})
+
+    def test_run_file_says_stopped_on_a_crash(self) -> None:
+        with self.assertRaises(RuntimeError):
+            self._scrape("salesforce", boom=RuntimeError("x"))
+        self.assertEqual(cli._read_run("acme")["status"], "stopped")
+
+
+class WindowTests(_Home):
+    def test_window_waits_for_enter_even_after_ctrl_c(self) -> None:
+        prompts = []
+
+        def stop(_args):
+            raise KeyboardInterrupt
+
+        with patch.object(cli, "_scrape", stop), \
+             patch("builtins.input", side_effect=lambda p="": prompts.append(p) or ""), \
+             contextlib.redirect_stdout(io.StringIO()):
+            rc = cli.main(["scrape", "acme", "--source", "salesforce", "--deep", "--window"])
+        self.assertEqual(rc, 130)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("press Enter to close this window", prompts[0])
+
+
+class MenuTests(_Home):
+    def _menu(self, answers):
+        inputs = iter(answers)
+        out = io.StringIO()
+        popen = MagicMock(return_value=MagicMock(pid=4242))
+        with patch("builtins.input", side_effect=lambda _p="": next(inputs)), \
+             patch.object(cli, "_ensure_server_running", lambda: None), \
+             patch.object(cli.subprocess, "Popen", popen), \
+             patch.object(cli.urllib.request, "urlopen") as urlopen, \
+             contextlib.redirect_stdout(out):
+            cli.main([])
+        return popen, urlopen, out.getvalue()
+
+    @unittest.skipUnless(os.name == "nt", "a console window of its own is Windows-only")
+    def test_s_starts_salesforce_in_its_own_window(self) -> None:
+        popen, _u, text = self._menu(["s", "", "", "", "0"])     # s -> [acme] -> [a] -> Enter -> 0
+        cmd = popen.call_args.args[0]
+        self.assertEqual(cmd[:3], [sys.executable, "-m", "m365_lake"])
+        self.assertEqual(cmd[3:], ["scrape", "acme", "--source", "salesforce", "--deep", "--window"])
+        self.assertEqual(popen.call_args.kwargs["creationflags"], subprocess.CREATE_NEW_CONSOLE)
+        self.assertEqual(cli._read_run("acme")["pid"], 4242)
+        self.assertIn("Salesforce in its own window", text)
+        self.assertIn("This menu stays free", text)
+
+    @unittest.skipUnless(os.name == "nt", "a console window of its own is Windows-only")
+    def test_quick_test_is_ten_records(self) -> None:
+        popen, _u, _t = self._menu(["s", "", "b", "", "0"])
+        self.assertEqual(popen.call_args.args[0][-2:], ["--max-items", "10"])
+
+    def test_menu_shows_the_window_state(self) -> None:
+        cli._write_run("acme", {"status": "running", "pid": self._other_python(), "window": True,
+                                "started": cli._now()})
+        _p, _u, text = self._menu(["0"])
+        self.assertIn("● Salesforce running in its own window", text)
+
+        cli._write_run("acme", {"status": "running", "pid": self._dead_pid(), "window": True,
+                                "started": cli._now()})
+        _p, _u, text = self._menu(["0"])
+        self.assertIn("Salesforce stopped before finishing", text)
+
+        cli._write_run("acme", {"status": "finished", "pid": 1, "ended": cli._now(),
+                                "result": {"new": 5, "files": 2, "errors": 0}})
+        _p, _u, text = self._menu(["0"])
+        self.assertIn("✓ Salesforce finished", text)
+        self.assertIn("new=5 files=2 errors=0", text)
+
+    def test_while_running_no_second_window_and_no_delete(self) -> None:
+        cli._write_run("acme", {"status": "running", "pid": self._other_python(), "window": True,
+                                "started": cli._now()})
+        popen, urlopen, text = self._menu(["s", "", "", "9", "", "", "0"])
+        popen.assert_not_called()
+        urlopen.assert_not_called()
+        self.assertIn("already running in its own window", text)
+        self.assertIn("Nothing deleted", text)
+
+    def test_enter_alone_redraws(self) -> None:
+        _p, _u, text = self._menu(["", "0"])
+        self.assertEqual(text.count("SIGN IN"), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
