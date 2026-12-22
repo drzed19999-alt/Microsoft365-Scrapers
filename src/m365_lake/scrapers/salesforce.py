@@ -157,14 +157,17 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
         seen = await ctx.ingest.seen_ids(ctx.account_id, SOURCE) if not ctx.full else set()
         budget = ctx.max_items
 
+        tab_objects, labels, order = await _org_tabs(page, ctx)
+
         any_rows = False
-        objects_to_list = () if ctx.deep_only else _LIST_OBJECTS
+        objects_to_list = () if ctx.deep_only else tab_objects
         if ctx.deep_only:
             ui.info(SOURCE, "skipping the list views: resuming the record pass")
         for obj in objects_to_list:
             if budget is not None and budget <= 0:
                 break
-            got = await _extract_object(page, ctx, obj, origin, seen, budget, report)
+            got = await _extract_object(page, ctx, obj, origin, seen, budget, report,
+                                        label=labels.get(obj), order=order.get(obj, 99))
             if got > 0:
                 any_rows = True
                 if budget is not None:
@@ -500,7 +503,8 @@ async def _ingest_rows(ctx, obj, origin, view, rows, seen, report) -> int:
     return new
 
 
-async def _extract_object(page, ctx, obj: str, origin: str, seen: set, budget: int | None, report) -> int:
+async def _extract_object(page, ctx, obj: str, origin: str, seen: set, budget: int | None,
+                          report, label: str | None = None, order: int = 99) -> int:
     """Pull one object across every available list view, deduped by record id.
 
     Salesforce exposes no "All" system view here, and we create nothing in the
@@ -561,8 +565,9 @@ async def _extract_object(page, ctx, obj: str, origin: str, seen: set, budget: i
                 "display_name": ctx.display_name,
                 "source": SOURCE,
                 "folder_id": obj,
-                "name": obj,
-                "full_path": obj,
+                "name": label or obj,
+                # sorts the viewer's tabs into the org's own order
+                "full_path": f"{order:02d} {label or obj}",
             })
             folder_posted = True
 
@@ -614,6 +619,84 @@ _DEEP_TEXT_JS = r"""
     return parts.join(' ').replace(/\s+/g, ' ').trim();
   };
 """
+
+# The org's tab bar decides what there is to pull: "Accounts & Facilities",
+# "Contacts", "Biodesix Events", ... A hardcoded object list missed every
+# custom object. Tabs are anchors to /lightning/o/<Object>/home; prefer the
+# ones inside the nav bar element, and fall back to every such link on the page
+# when no nav bar element is found, saying which it used.
+_NAV_JS = r"""() => {
+""" + _DQA_JS + _DEEP_TEXT_JS + r"""
+  const inNav = (el) => {
+    for (let n = el; n; n = n.parentNode || n.host) {
+      if (n.tagName && n.tagName.indexOf('ONE-APP-NAV-BAR') === 0) return true;
+    }
+    return false;
+  };
+  const nav = [], all = [], seenNav = new Set(), seenAll = new Set();
+  for (const a of _dqa(document, 'a[href]')) {
+    const m = (a.getAttribute('href') || '').match(/\/lightning\/o\/([A-Za-z0-9_]+)\/(?:home|list)\b/);
+    if (!m) continue;
+    const label = ((a.getAttribute('title') || '') || _deepText(a)).trim().slice(0, 80);
+    if (!seenAll.has(m[1])) { seenAll.add(m[1]); all.push([m[1], label]); }
+    if (inNav(a) && !seenNav.has(m[1])) { seenNav.add(m[1]); nav.push([m[1], label]); }
+  }
+  return {nav: nav, all: all};
+}"""
+
+# Tabs that are not lists of records: reports and dashboards are query output,
+# Files are downloaded with the record that holds them.
+_SKIP_TABS = {"Report", "Dashboard", "ContentDocument", "CollaborationGroup", "Folder"}
+_GENERIC_LABELS = {"", "view all", "view report", "more"}
+
+
+async def _org_tabs(page, ctx) -> tuple[list[str], dict[str, str], dict[str, int]]:
+    """Objects to pull, in the org's tab order, with the org's own labels.
+
+    Every tab is pulled, then any built-in object the bar did not show, so a
+    run never covers less than it did before. The labels are stored on the
+    folders straight away, which also relabels a --deep-only run.
+    """
+    found: dict = {}
+    size = page.viewport_size
+    try:
+        # A narrow window folds tabs into "More", where they are not rendered.
+        if size:
+            await page.set_viewport_size({"width": 2560, "height": size["height"]})
+            await page.wait_for_timeout(1500)
+        found = await page.evaluate(_NAV_JS) or {}
+    except Exception as e:
+        log.debug("tab discovery failed: %s", e)
+    finally:
+        if size:
+            with contextlib.suppress(Exception):
+                await page.set_viewport_size(size)
+
+    tabs = found.get("nav") or found.get("all") or []
+    where = "nav bar" if found.get("nav") else "links on the page (no nav bar element)"
+    labels: dict[str, str] = {}
+    for obj, lab in tabs:
+        labels[obj] = obj if (lab or "").strip().lower() in _GENERIC_LABELS else lab
+    if tabs:
+        ui.info(SOURCE, f"org tabs, from the {where}: " + ", ".join(labels[o] for o, _ in tabs))
+        skipped = [labels[o] for o, _ in tabs if o in _SKIP_TABS]
+        if skipped:
+            ui.info(SOURCE, f"  · not lists of records, not pulled: {', '.join(skipped)}")
+    else:
+        ui.warn(SOURCE, "could not read the org's tab bar; pulling the built-in objects only")
+
+    objects = [o for o, _ in tabs if o not in _SKIP_TABS]
+    objects += [o for o in _LIST_OBJECTS if o not in objects]
+    order = {o: i for i, o in enumerate(objects, start=1)}
+    for obj in objects:
+        if obj in labels:
+            await ctx.ingest.post_folder({
+                "account_id": ctx.account_id, "display_name": ctx.display_name,
+                "source": SOURCE, "folder_id": obj, "name": labels[obj],
+                "full_path": f"{order[obj]:02d} {labels[obj]}",
+            })
+    return objects, labels, order
+
 
 _LAYOUT_COUNT_JS = r"""() => {
 """ + _DQA_JS + r"""
@@ -753,6 +836,64 @@ def _records_to_deepen(account_id: str, redo: bool,
     return out
 
 
+_SF_REF = re.compile(r"/lightning/r/(?:([A-Za-z0-9_]+)/)?([a-zA-Z0-9]{15,18})/view")
+
+
+def _lake_rows(account_id: str, sql: str) -> list[tuple]:
+    """Read-only rows from the lake; the ingest server owns every write."""
+    db = paths().db
+    if not db.is_file():
+        return []
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        return con.execute(sql, (account_id, SOURCE)).fetchall()
+    finally:
+        con.close()
+
+
+def _existing_folders(account_id: str) -> set[str]:
+    return {r[0] for r in _lake_rows(
+        account_id, "SELECT folder_id FROM folders WHERE account_id=? AND source=?")}
+
+
+def _linked_records(account_id: str, only: set | None = None,
+                    parent_objects: tuple[str, ...] = ()) -> list[tuple]:
+    """Records the stored related lists link to that the lake does not hold.
+
+    Same shape as _records_to_deepen, so they go through the same pass. Files
+    are not records - they are downloaded with the record that lists them.
+    """
+    rows = _lake_rows(account_id, "SELECT item_id, folder_id, raw_meta_json FROM items "
+                                  "WHERE account_id=? AND source=?")
+    have = {r[0] for r in rows}
+    out: dict[str, tuple] = {}
+    for item_id, folder_id, meta_json in rows:
+        if only is not None and item_id not in only:
+            continue
+        try:
+            meta = json.loads(meta_json or "{}")
+        except Exception:
+            continue
+        if not meta.get("deep"):
+            continue
+        if parent_objects and (meta.get("object") or folder_id or "").lower() not in parent_objects:
+            continue
+        for rel in meta.get("related") or []:
+            for row in rel.get("rows") or []:
+                m = _SF_REF.search(row.get("url") or "")
+                if not m:
+                    continue
+                obj, rid = m.group(1) or "", m.group(2)
+                if obj == "ContentDocument" or rid.startswith("069"):
+                    continue
+                if rid in have or rid in out:
+                    continue
+                path = f"/lightning/r/{obj + '/' if obj else ''}{rid}/view"
+                out[rid] = (rid, (row.get("name") or rid)[:120], obj, path,
+                            {"followed_from": item_id})
+    return list(out.values())
+
+
 async def _download_doc(page, file_host: str, doc_id: str) -> dict | None:
     """Fetch one file's bytes straight from Salesforce's content endpoint.
 
@@ -781,7 +922,11 @@ async def _download_doc(page, file_host: str, doc_id: str) -> dict | None:
     disp = resp.headers.get("content-disposition", "")
     m = re.search(r"filename\*?=(?:UTF-8'')?\"?([^\";]+)", disp)
     name = unquote(m.group(1)).strip() if m else f"{doc_id}.bin"
-    return {"filename": name, "byte_size": len(body),
+    # source_url carries the 069 document id, which is how the viewer matches a
+    # "Notes & Attachments" row to this saved copy instead of linking out.
+    ctype = (resp.headers.get("content-type") or "").split(";")[0].strip() or None
+    return {"filename": name, "byte_size": len(body), "content_type": ctype,
+            "source_url": url,
             "data_b64": base64.b64encode(body).decode("ascii")}
 
 
@@ -812,7 +957,13 @@ def _render_body(name: str, data: dict, self_id: str = "") -> str:
     return "\n".join(out).strip()
 
 
-async def _scrape_record(page, ctx, origin: str, file_host: str, rec, report) -> None:
+# /lightning/r/<Object>/<id>/view - Lightning settles on this form even when the
+# link it was opened from was the object-less /lightning/r/<id>/view.
+_SF_URL_OBJ = re.compile(r"/lightning/r/([A-Za-z0-9_]+)/[a-zA-Z0-9]{15,18}/view")
+
+
+async def _scrape_record(page, ctx, origin: str, file_host: str, rec, report,
+                         folders: set | None = None) -> None:
     """Open one record page and store its fields, related lists and files."""
     rid, name, obj, path, meta = rec
     url = path if path.startswith("http") else origin + path
@@ -827,6 +978,18 @@ async def _scrape_record(page, ctx, origin: str, file_host: str, rec, report) ->
         if await page.evaluate(_LAYOUT_COUNT_JS):
             break
         await page.wait_for_timeout(400)
+
+    # A record reached through a link may not say what it is until Lightning
+    # rewrites the URL. Give it a folder of its own so the viewer can list it.
+    if not obj:
+        m = _SF_URL_OBJ.search(page.url)
+        obj = m.group(1) if m else "Record"
+    if folders is not None and obj not in folders:
+        await ctx.ingest.post_folder({
+            "account_id": ctx.account_id, "display_name": ctx.display_name,
+            "source": SOURCE, "folder_id": obj, "name": obj, "full_path": f"90 {obj}",
+        })
+        folders.add(obj)
 
     # Related lists load only as their card comes into view: scrolling to the
     # bottom renders the headers and leaves every row behind.
@@ -921,6 +1084,36 @@ async def _scrape_record(page, ctx, origin: str, file_host: str, rec, report) ->
     report.items_updated += 1
 
 
+async def _run_records(page, ctx, origin: str, file_host: str, recs, report,
+                       what: str, folders: set | None = None) -> list[str] | None:
+    """Open each record in turn. The ids done, or None if the session died."""
+    total = len(recs)
+    started = time.monotonic()
+    done_ids: list[str] = []
+    for done, rec in enumerate(recs, start=1):
+        try:
+            await _scrape_record(page, ctx, origin, file_host, rec, report, folders)
+            done_ids.append(rec[0])
+        except _SessionExpired:
+            msg = (f"session expired after {done - 1} of {total} {what}. "
+                   "Re-send the bridge from the extension and run this again - "
+                   "it resumes from where it stopped, nothing is lost.")
+            ui.warn(SOURCE, msg)
+            report.errors.append(f"salesforce_deep_session: {msg}")
+            return None
+        except Exception as e:
+            ui.warn(SOURCE, f"  \u21b3 {rec[1][:40]}: {e}")
+            report.errors.append(f"salesforce_deep {rec[0]}: {e}")
+
+        if done % 10 == 0 or done == total:
+            elapsed = time.monotonic() - started
+            left = (total - done) * (elapsed / done)
+            ui.info(SOURCE, f"  \u00b7 {done}/{total} {what} "
+                            f"({elapsed / 60:.1f}m elapsed, ~{left / 60:.0f}m left, "
+                            f"{report.attachments} file(s))")
+    return done_ids
+
+
 async def _deep_pass(page, ctx, origin: str, report) -> None:
     """Open every stored record that has no detail yet. Resumable by design."""
     objects = tuple(o.lower() for o in (ctx.deep_objects or ()))
@@ -929,40 +1122,70 @@ async def _deep_pass(page, ctx, origin: str, report) -> None:
     # has detail - otherwise the second check silently does nothing.
     pending = _records_to_deepen(ctx.account_id, redo=ctx.full or bool(match),
                                  objects=objects, match=match)
+    file_host = origin.replace("lightning.force.com", "file.force.com")
+    folders = _existing_folders(ctx.account_id)
+
+    done_ids: list[str] = []
     if not pending:
         if match:
             ui.warn(SOURCE, f"record detail: no stored record matches {ctx.deep_match!r}")
-        else:
-            ui.ok(SOURCE, "record detail: every stored record already has it")
-        return
-    if ctx.max_items:
-        pending = pending[: ctx.max_items]
-
-    file_host = origin.replace("lightning.force.com", "file.force.com")
-    total = len(pending)
-    scope = f" [{', '.join(ctx.deep_objects)}]" if ctx.deep_objects else ""
-    if match:
-        scope += f" matching {ctx.deep_match!r}"
-    ui.step(SOURCE, f"record detail: opening {total} record(s){scope}")
-    started = time.monotonic()
-
-    for done, rec in enumerate(pending, start=1):
-        try:
-            await _scrape_record(page, ctx, origin, file_host, rec, report)
-        except _SessionExpired:
-            msg = (f"session expired after {done - 1} of {total} records. "
-                   "Re-send the bridge from the extension and run this again - "
-                   "it resumes from where it stopped, nothing is lost.")
-            ui.warn(SOURCE, msg)
-            report.errors.append(f"salesforce_deep_session: {msg}")
             return
-        except Exception as e:
-            ui.warn(SOURCE, f"  \u21b3 {rec[1][:40]}: {e}")
-            report.errors.append(f"salesforce_deep {rec[0]}: {e}")
+        ui.ok(SOURCE, "record detail: every stored record already has it")
+    else:
+        if ctx.max_items:
+            pending = pending[: ctx.max_items]
+        scope = f" [{', '.join(ctx.deep_objects)}]" if ctx.deep_objects else ""
+        if match:
+            scope += f" matching {ctx.deep_match!r}"
+        ui.step(SOURCE, f"record detail: opening {len(pending)} record(s){scope}")
+        got = await _run_records(page, ctx, origin, file_host, pending, report,
+                                 "records", folders)
+        if got is None:
+            return
+        done_ids = got
 
-        if done % 10 == 0 or done == total:
-            elapsed = time.monotonic() - started
-            left = (total - done) * (elapsed / done)
-            ui.info(SOURCE, f"  \u00b7 {done}/{total} records "
-                            f"({elapsed / 60:.1f}m elapsed, ~{left / 60:.0f}m left, "
-                            f"{report.attachments} file(s))")
+    if ctx.deep_follow:
+        # A spot check follows only the records it just opened, one hop.
+        await _follow_links(page, ctx, origin, file_host, report, folders,
+                            only=set(done_ids) if match else None,
+                            parent_objects=objects)
+
+
+# How far to chase links in one run. Each round opens what the previous round's
+# records point at; the next run carries on from the lake, so nothing is lost
+# by stopping - this only bounds one sitting.
+_FOLLOW_ROUNDS = 3
+
+
+async def _follow_links(page, ctx, origin: str, file_host: str, report, folders: set,
+                        only: set | None, parent_objects: tuple[str, ...]) -> None:
+    """Save the records the related lists point at that no list view held.
+
+    A record's related lists link Users, Orders, Kit Orders and records from
+    views this account cannot open. Without them those links lead nowhere but
+    back to Salesforce, so open each one and store it like any other record.
+    """
+    failed: set[str] = set()
+    for rnd in range(1, _FOLLOW_ROUNDS + 1):
+        refs = [r for r in _linked_records(ctx.account_id, only, parent_objects)
+                if r[0] not in failed]
+        if ctx.max_items:
+            refs = refs[: ctx.max_items]
+        if not refs:
+            if rnd == 1:
+                ui.ok(SOURCE, "linked records: every one the related lists point at is saved")
+            return
+        kinds: dict[str, int] = {}
+        for r in refs:
+            kinds[r[2] or "?"] = kinds.get(r[2] or "?", 0) + 1
+        mix = ", ".join(f"{k} {n}" for k, n in sorted(kinds.items(), key=lambda kv: -kv[1]))
+        ui.step(SOURCE, f"linked records, round {rnd}: opening {len(refs)} ({mix})")
+        got = await _run_records(page, ctx, origin, file_host, refs, report,
+                                 "linked records", folders)
+        if got is None:
+            return
+        failed |= {r[0] for r in refs} - set(got)
+        if only is not None:
+            return
+    ui.info(SOURCE, f"linked records: stopped after {_FOLLOW_ROUNDS} rounds; "
+                    "the next run carries on from here")

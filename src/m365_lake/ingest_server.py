@@ -186,6 +186,16 @@ async def get_item(request: web.Request) -> web.Response:
     return web.json_response({"item": item})
 
 
+async def known_items(request: web.Request) -> web.Response:
+    """GET /known?account_id=&source=&ids=a,b,c -> the subset stored in the lake."""
+    if r := _loopback_only(request):
+        return r
+    q = request.query
+    ids = [i.strip() for i in q.get("ids", "").split(",") if i.strip()]
+    found = db.known_ids(request.app["db"], q["account_id"], q["source"], ids)
+    return web.json_response({"known": found})
+
+
 async def get_blob(request: web.Request) -> web.Response | web.StreamResponse:
     if r := _loopback_only(request):
         return r
@@ -392,6 +402,7 @@ def build_app(db_path: Path | None = None, blob_root: Path | None = None, viewer
     app.router.add_get("/folders", list_folders)
     app.router.add_get("/items", list_items)
     app.router.add_get("/item", get_item)
+    app.router.add_get("/known", known_items)
     app.router.add_get("/blob/{sha}", get_blob)
     app.router.add_post("/compact", compact)
     app.router.add_post("/reset", reset)

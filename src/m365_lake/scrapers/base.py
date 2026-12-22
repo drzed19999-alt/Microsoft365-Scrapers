@@ -58,6 +58,7 @@ class ScrapeContext:
     # Deepen only records whose name contains this (case-insensitive). For
     # spot-checking one record against Salesforce without a whole pass.
     deep_match: str = ""
+    deep_follow: bool = True
 
 
 class IngestClient:

@@ -383,6 +383,20 @@ def list_items(
     return out
 
 
+def known_ids(conn: sqlite3.Connection, account_id: str, source: str,
+              ids: list[str]) -> list[str]:
+    """Which of these item ids the lake holds - so a link can open locally."""
+    want = [i for i in dict.fromkeys(ids) if i][:2000]
+    found: list[str] = []
+    for start in range(0, len(want), 500):           # stay under SQLite's variable cap
+        chunk = want[start:start + 500]
+        marks = ",".join("?" * len(chunk))
+        found += [r[0] for r in conn.execute(
+            f"SELECT item_id FROM items WHERE account_id = ? AND source = ? "
+            f"AND item_id IN ({marks})", [account_id, source, *chunk])]
+    return found
+
+
 def get_item(conn: sqlite3.Connection, account_id: str, source: str, item_id: str) -> dict | None:
     row = conn.execute(
         """

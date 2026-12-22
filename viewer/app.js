@@ -3,6 +3,7 @@ const state = {
   accounts: [], accountId: null, source: null, folderId: null,
   itemId: null, items: [], query: "", searchAll: false,
   sort: "new", offset: 0, limit: 200, hasMore: false,
+  sfTrail: [],   // records left behind by following a link, for "Back to <name>"
 };
 
 // Inline line-icons (feather-ish), stroke uses currentColor.
@@ -201,6 +202,7 @@ async function loadFolders(){
   if (!state.accountId || !state.source){ $("#folders").innerHTML=""; return; }
   const { folders } = await api("/folders", { account_id:state.accountId, source:state.source });
   const box = $("#folders"); box.innerHTML = "";
+  if (isSf()){ renderSfTabs(box, folders); await loadItems(); return; }
   box.appendChild(el("div","f-head",`${srcLabel(state.source)} folders`));
   const mk = (id, name, path, count, active, iconSvg) => {
     const d = el("div","folder"+(active?" active":""));
@@ -474,10 +476,21 @@ function syncSfMode(open){
 
 const SF_MAX_COLS = 12;
 
+// A record reached by following a link was never in a list view, so it has no
+// list columns - only the fields from its own page. Use those where columns
+// are missing, so it still fills the table.
+function sfCells(it){
+  const m = it.raw_meta || {};
+  return Object.assign({}, m.fields || {}, m.columns || {});
+}
+
 function sfColumns(items){
   const seen = [];
+  const listCols = items.some(it => it.raw_meta && it.raw_meta.columns
+                                    && Object.keys(it.raw_meta.columns).length);
   for (const it of items){
-    const cols = (it.raw_meta && it.raw_meta.columns) || {};
+    const m = it.raw_meta || {};
+    const cols = (listCols ? m.columns : m.fields) || {};
     for (const k of Object.keys(cols)) if (!seen.includes(k)) seen.push(k);
     if (seen.length >= SF_MAX_COLS) break;
   }
@@ -498,7 +511,7 @@ function renderSfTable(items){
 
   const tb = el("tbody");
   items.forEach((it, i) => {
-    const cells = (it.raw_meta && it.raw_meta.columns) || {};
+    const cells = sfCells(it);
     const tr = el("tr", state.itemId===it.item_id ? "active" : "");
     tr.appendChild(el("td","sf-num", String(i+1)));
     const name = it.subject || cells[cols[0]] || "(no name)";
@@ -512,6 +525,7 @@ function renderSfTable(items){
     tr.onclick = (e) => {
       e.preventDefault();
       state.itemId = it.item_id;
+      state.sfTrail = [];
       document.querySelectorAll(".sf-table tr.active").forEach(n=>n.classList.remove("active"));
       tr.classList.add("active");
       loadItem(it.source || state.source, it.item_id);
@@ -530,8 +544,17 @@ function renderSfRecord(item, source){
   const meta = item.raw_meta || {};
   const wrap = el("div","sf-rec");
 
-  const back = el("button","sf-back",`<span data-icon="chevron-left"></span>Back to list`);
+  const trail = state.sfTrail || [];
+  const prev = trail[trail.length - 1];
+  const back = el("button","sf-back",
+    `<span data-icon="chevron-left"></span>${prev ? "Back to " + esc(prev.name) : "Back to list"}`);
   back.onclick = () => {
+    if (prev){
+      state.sfTrail = trail.slice(0, -1);
+      state.itemId = prev.id;
+      loadItem("salesforce", prev.id);
+      return;
+    }
     state.itemId = null;
     syncSfMode(false);
     document.querySelectorAll(".sf-table tr.active").forEach(n=>n.classList.remove("active"));
@@ -589,9 +612,9 @@ function renderSfRecord(item, source){
     box.appendChild(el("h2", null, `Files (${atts.length})`));
     const ab = el("div","attachments");
     for (const a of atts){
-      const href = a.blob_sha256
-        ? `/blob/${a.blob_sha256}?filename=${encodeURIComponent(a.filename)}&content_type=${encodeURIComponent(a.content_type||"")}`
-        : a.source_url;
+      // Local copy only. source_url is Salesforce's download link - following
+      // it would leave the lake, which is the one thing these links must not do.
+      const href = sfBlobHref(a);
       const sz = a.byte_size ? `<span class="sz">${humanBytes(a.byte_size)}</span>` : "";
       const chip = href ? el("a","chip") : el("span","chip");
       if (href){ chip.href = href; chip.target="_blank"; chip.rel="noopener"; }
@@ -610,20 +633,16 @@ function renderSfRecord(item, source){
     const rows = rel.rows || [];
     if (rows.length){
       const ul = el("ul");
-      for (const r of rows){
-        const li = el("li");
-        li.innerHTML = r.url
-          ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.name)}</a>`
-          : esc(r.name);
-        ul.appendChild(li);
-      }
+      for (const r of rows) ul.appendChild(sfRelatedRow(r, item, meta));
       card.appendChild(ul);
     } else {
       card.appendChild(el("div","sf-empty","No records"));
     }
     if (rel.truncated && rel.view_all){
+      // Labelled for what it is: the rows above are all that were saved, and
+      // this one link deliberately leaves for Salesforce.
       const a = el("a","sf-viewall"); a.href = rel.view_all; a.target="_blank"; a.rel="noopener";
-      a.textContent = "View All in Salesforce";
+      a.innerHTML = `${rows.length} of ${esc(String(rel.count ?? 0))}+ saved · full list in Salesforce <span data-icon="external"></span>`;
       card.appendChild(a);
     }
     right.appendChild(card);
@@ -633,6 +652,7 @@ function renderSfRecord(item, source){
   if (right.childNodes.length) cols.appendChild(right);
   wrap.appendChild(cols);
   setIcons(wrap);
+  sfResolveRefs(wrap, item);
   return wrap;
 }
 
@@ -657,4 +677,127 @@ function sfSectionsFromBody(body, meta){
     if (i > 0) cur.fields.push([line.slice(0, i), line.slice(i + 2)]);
   }
   return out.filter(s => s.fields.length);
+}
+
+
+// ---------- Salesforce: tab bar ----------
+// Salesforce has no folder tree: its objects sit in a tab bar across the top
+// ("Accounts & Facilities", "Contacts", ...). In Salesforce mode the folders
+// aside is laid out as that bar.
+const SF_LABELS = { Account:"Accounts", Contact:"Contacts", Lead:"Leads",
+  Opportunity:"Opportunities", Case:"Cases", Task:"Tasks", User:"Users" };
+
+function sfTabLabel(f){
+  // The scraper stores the org's own tab label as the folder name. Data from
+  // before that stored the API name, so fall back to the usual plural.
+  if (f.name && f.name !== f.folder_id) return f.name;
+  return SF_LABELS[f.folder_id] || f.folder_id.replace(/__c$/, "").replace(/_/g, " ");
+}
+
+function renderSfTabs(box, folders){
+  box.innerHTML = "";
+  const bar = el("nav","sf-tabs");
+  bar.setAttribute("aria-label", "Salesforce objects");
+  if (!state.folderId && folders.length) state.folderId = folders[0].folder_id;
+  for (const f of folders){
+    const t = el("button", "sf-tab" + (state.folderId === f.folder_id ? " active" : ""));
+    t.dataset.folder = f.folder_id;
+    t.innerHTML = `<span>${esc(sfTabLabel(f))}</span><span class="sf-tab-n">${f.item_count || 0}</span>`;
+    t.onclick = () => {
+      state.folderId = f.folder_id; state.itemId = null; state.offset = 0; state.sfTrail = [];
+      renderSfTabs(box, folders);
+      loadItems();
+    };
+    bar.appendChild(t);
+  }
+  box.appendChild(bar);
+}
+
+// ---------- Salesforce: links that stay in the lake ----------
+// Every related row points at a Salesforce record by id. Open the copy stored
+// here; never send the click to Salesforce.
+const SF_REF = /\/lightning\/r\/(?:([A-Za-z0-9_]+)\/)?([a-zA-Z0-9]{15,18})\/view/;
+
+function sfRef(url){
+  const m = SF_REF.exec(url || "");
+  return m ? { obj: m[1] || "", id: m[2] } : null;
+}
+
+function sfIsFile(ref){ return !!ref && (ref.obj === "ContentDocument" || ref.id.startsWith("069")); }
+
+function sfBlobHref(a){
+  return a && a.blob_sha256
+    ? `/blob/${a.blob_sha256}?filename=${encodeURIComponent(a.filename)}&content_type=${encodeURIComponent(a.content_type || "")}`
+    : null;
+}
+
+// The downloaded copy of a related file. New scrapes record the document id in
+// the attachment's source_url; older ones only have the stored file title.
+function sfFileFor(docId, rowName, item, meta){
+  const atts = (item.attachments || []).filter(a => a.blob_sha256);
+  let hit = atts.find(a => (a.source_url || "").includes(docId));
+  if (hit) return hit;
+  const f = (meta.files || []).find(x => x.document_id === docId);
+  const title = (f && f.title) || rowName || "";
+  hit = atts.find(a => {
+    const stem = (a.filename || "").replace(/\.[^.]+$/, "");
+    return stem && title.startsWith(stem);
+  });
+  if (hit) return hit;
+  if (atts.length === 1 && (meta.files || []).length === 1) return atts[0];
+  return null;
+}
+
+function sfRelatedRow(r, item, meta){
+  const li = el("li");
+  const ref = sfRef(r.url);
+  if (sfIsFile(ref)){
+    const a = sfFileFor(ref.id, r.name, item, meta);
+    if (a){
+      li.innerHTML = `<a class="sf-file" href="${esc(sfBlobHref(a))}" target="_blank" rel="noopener"
+        title="Saved copy">${fileTag(a.filename)}${esc(a.filename)}</a>`;
+    } else {
+      li.innerHTML = `<span class="sf-missing" title="This file was not downloaded">${esc(r.name)}</span>`;
+    }
+  } else if (ref){
+    // Resolved by sfResolveRefs once the lake says whether it has this record.
+    li.innerHTML = `<span class="sf-ref" data-id="${esc(ref.id)}">${esc(r.name)}</span>`;
+  } else {
+    li.innerHTML = `<span class="sf-missing">${esc(r.name)}</span>`;
+  }
+  return li;
+}
+
+async function sfResolveRefs(wrap, item){
+  const spans = [...wrap.querySelectorAll(".sf-ref[data-id]")];
+  if (!spans.length) return;
+  const ids = [...new Set(spans.map(s => s.dataset.id))];
+  // In batches: a record can list hundreds of related rows, and one GET with
+  // every id would pass the server's ~8KB request-line limit - failing quietly
+  // as "nothing is saved".
+  const known = new Set();
+  for (let i = 0; i < ids.length; i += 100){
+    try {
+      const r = await api("/known", { account_id: state.accountId, source: "salesforce",
+                                      ids: ids.slice(i, i + 100).join(",") });
+      for (const id of (r.known || [])) known.add(id);
+    } catch (e) { /* leave that batch unlinked rather than guess */ }
+  }
+  for (const sp of spans){
+    const id = sp.dataset.id;
+    if (known.has(id)){
+      const a = el("a", "sf-local", sp.innerHTML);
+      a.href = "#"; a.title = "Open the saved record";
+      a.onclick = (e) => {
+        e.preventDefault();
+        state.sfTrail = (state.sfTrail || []).concat([{ id: item.item_id, name: item.subject || "record" }]);
+        state.itemId = id;
+        loadItem("salesforce", id);
+      };
+      sp.replaceWith(a);
+    } else {
+      sp.className = "sf-missing";
+      sp.title = "Not saved yet - the record scrape picks it up on its next run";
+    }
+  }
 }

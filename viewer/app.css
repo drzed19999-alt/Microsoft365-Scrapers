@@ -202,8 +202,10 @@ main{display:grid;grid-template-columns:240px 400px 1fr;height:calc(100vh - var(
    display:none grid child leaves the grid entirely, so with three tracks
    (240px 0 1fr) hiding the list moved the record into the 0px track: it
    rendered, at zero width, beside an empty 1fr column. Pin both explicitly. */
-main.sf{grid-template-columns:240px minmax(0,1fr)}
-main.sf .items,main.sf .reading{grid-column:2;grid-row:1}
+main.sf{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
+main.sf .folders{grid-column:1;grid-row:1;overflow-x:auto;overflow-y:hidden;padding:0;
+  border-right:0;border-bottom:1px solid var(--border)}
+main.sf .items,main.sf .reading{grid-column:1;grid-row:2}
 main.sf .reading{display:none}
 main.sf.sf-open .items{display:none}
 main.sf.sf-open .reading{display:block;background:var(--bg)}
@@ -287,3 +289,22 @@ table.sf-table{border-collapse:separate;border-spacing:0;width:max-content;min-w
 
 .build-stamp{font-family:var(--mono);font-size:.6rem;color:var(--muted);opacity:.55;
   margin-left:.5rem;letter-spacing:.02em}
+
+/* Salesforce object tabs: the org's own nav bar, in OUTLAWS colours */
+.sf-tabs{display:flex;align-items:stretch;padding:0 .75rem;min-height:42px}
+.sf-tab{background:none;border:0;border-bottom:3px solid transparent;color:var(--muted);
+  font:inherit;font-size:.82rem;font-weight:600;padding:.6rem .95rem .45rem;cursor:pointer;
+  display:flex;align-items:center;gap:.45rem;white-space:nowrap}
+.sf-tab:hover{color:var(--text);background:var(--panel-2)}
+.sf-tab.active{color:var(--gold-bright);border-bottom-color:var(--gold)}
+.sf-tab-n{font-size:.68rem;color:var(--muted-2);font-weight:600}
+
+/* related rows: saved copies are gold links, the rest say so and go nowhere */
+.sf-relcard li a.sf-local,.sf-relcard li a.sf-file{color:var(--gold-bright);text-decoration:none;cursor:pointer}
+.sf-relcard li a.sf-local:hover,.sf-relcard li a.sf-file:hover{text-decoration:underline}
+.sf-relcard li a.sf-file .fi{display:inline-flex;vertical-align:-2px;margin-right:.35rem}
+.sf-relcard li a.sf-file .fi svg{width:13px;height:13px}
+.sf-relcard .sf-ref,.sf-relcard .sf-missing{color:var(--muted)}
+.sf-relcard .sf-missing::after{content:"not saved";margin-left:.45rem;font-size:.64rem;
+  color:var(--muted-2);border:1px solid var(--border);border-radius:4px;padding:0 .3rem}
+.sf-viewall svg{width:11px;height:11px;vertical-align:-1px;margin-left:.2rem}

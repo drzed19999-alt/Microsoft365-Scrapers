@@ -181,6 +181,7 @@ async def _run_sources(
     deep_objects: tuple[str, ...] = (),
     deep_only: bool = False,
     deep_match: str = "",
+    deep_follow: bool = True,
     proxy_override: str | None = None,
     attach: bool = False,
     edge_profile: str = "Default",
@@ -205,6 +206,7 @@ async def _run_sources(
                 deep_objects=deep_objects,
                 deep_only=deep_only,
                 deep_match=deep_match,
+                deep_follow=deep_follow,
             )
             for src in sources:
                 fn = SCRAPERS.get(src)
@@ -270,6 +272,8 @@ def cmd_scrape(args: argparse.Namespace) -> int:
         run_kwargs["deep_only"] = True
     if getattr(args, "deep_match", None):
         run_kwargs["deep_match"] = args.deep_match
+    if getattr(args, "no_follow", False):
+        run_kwargs["deep_follow"] = False
     if getattr(args, "deep", False):
         run_kwargs["deep"] = True
         if getattr(args, "deep_object", None):
@@ -769,6 +773,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="skip the list views and resume the record pass straight away")
     sp.add_argument("--deep-match", default=None,
                     help="deepen only records whose name contains this (spot-check one record)")
+    sp.add_argument("--no-follow", action="store_true",
+                    help="Salesforce --deep: do not open the records the related lists "
+                         "link to (Users, Orders, ...) - only the listed ones")
     sp.add_argument("--show", action="store_true", help="run with a visible browser window (debug)")
     sp.add_argument("--proxy", default=None,
                     help="override proxy for this run (or 'direct' to bypass)")
