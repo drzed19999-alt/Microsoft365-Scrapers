@@ -24,6 +24,36 @@ from m365_lake.config import paths, salesforce_landings
 ACCOUNT = "biodesix"
 ROW_JS = "() => document.querySelectorAll('tr[data-row-key-value]').length"
 
+# Battery: compare a flat querySelectorAll against a shadow-piercing deep walk
+# and against <template> content, to locate where the 23 rows actually live.
+BATTERY_JS = r"""() => {
+  const q = s => { try { return document.querySelectorAll(s).length; } catch(e){ return -1; } };
+  function deep(sel){
+    let n = 0; const seen = new Set();
+    (function walk(root){
+      try { n += root.querySelectorAll(sel).length; } catch(e){}
+      root.querySelectorAll('*').forEach(e => {
+        if (e.shadowRoot && !seen.has(e.shadowRoot)) { seen.add(e.shadowRoot); walk(e.shadowRoot); }
+      });
+    })(document);
+    return n;
+  }
+  let tmplRows = 0;
+  document.querySelectorAll('template').forEach(t => {
+    try { tmplRows += t.content.querySelectorAll('[data-row-key-value]').length; } catch(e){}
+  });
+  const shadowHosts = [...document.querySelectorAll('*')].filter(e => e.shadowRoot).length;
+  return {
+    flat_tr_key: q('tr[data-row-key-value]'),
+    flat_any_key: q('[data-row-key-value]'),
+    deep_tr_key: deep('tr[data-row-key-value]'),
+    deep_any_key: deep('[data-row-key-value]'),
+    templates: q('template'),
+    tmpl_rows: tmplRows,
+    shadow_hosts: shadowHosts,
+  };
+}"""
+
 
 async def main() -> int:
     ss = paths().storage_state(ACCOUNT)
@@ -45,29 +75,41 @@ async def main() -> int:
         page = await bs.new_page()
         await page.goto(url, wait_until="domcontentloaded", timeout=60_000)
 
-        for step in range(12):
-            await page.wait_for_timeout(3000)
-            t = (step + 1) * 3
-            # main-frame evaluate, distinguishing a thrown error from a real 0
+        print(f"{'t':>4} {'content':>7} {'flatTr':>6} {'locator':>7} {'deepTr':>6} "
+              f"{'deepAny':>7} {'tmpl':>4} {'tmplRows':>8} {'shadow':>6}")
+        for step in range(10):
+            await page.wait_for_timeout(4000)
+            t = (step + 1) * 4
+            content = await page.content()
+            c_rows = len(re.findall(r'data-row-key-value="\w{15,18}"', content))
             try:
-                main_s = str(await page.evaluate(ROW_JS))
+                bat = await page.evaluate(BATTERY_JS)
             except Exception as e:
-                main_s = f"THREW: {str(e).splitlines()[0][:70]}"
-            frames = page.frames
-            print(f"t={t:>2}s  url={page.url[:55]:<55}  main={main_s}  frames={len(frames)}")
-            if len(frames) > 1:
-                for fr in frames:
-                    try:
-                        c_s = str(await fr.evaluate(ROW_JS))
-                    except Exception as e:
-                        c_s = f"THREW:{str(e).splitlines()[0][:40]}"
-                    tag = "MAIN" if fr is page.main_frame else "sub "
-                    print(f"        [{tag}] rows={c_s:<6} {fr.url[:70]}")
+                print(f"t={t:>2}s  battery THREW: {str(e).splitlines()[0][:70]}")
+                continue
+            try:
+                loc = await page.locator("tr[data-row-key-value]").count()
+            except Exception:
+                loc = "ERR"
+            print(f"{t:>3}s {c_rows:>7} {bat['flat_tr_key']:>6} {str(loc):>7} "
+                  f"{bat['deep_tr_key']:>6} {bat['deep_any_key']:>7} "
+                  f"{bat['templates']:>4} {bat['tmpl_rows']:>8} {bat['shadow_hosts']:>6}")
 
-        content = await page.content()
-        n_content = len(re.findall(r'data-row-key-value="\w{15,18}"', content))
-        print(f"\ncontent() rows: {n_content}")
-        print(f"content() iframe tags: {content.count('<iframe')}")
+        # Show one real row's live outerHTML via whichever path finds it.
+        sample = await page.evaluate(r"""() => {
+          function deepFind(){
+            const seen=new Set(); let hit=null;
+            (function walk(root){
+              if(hit) return;
+              const el = root.querySelector('tr[data-row-key-value]');
+              if(el){ hit=el; return; }
+              root.querySelectorAll('*').forEach(e=>{ if(e.shadowRoot && !seen.has(e.shadowRoot)){seen.add(e.shadowRoot); walk(e.shadowRoot);} });
+            })(document);
+            return hit ? hit.outerHTML.slice(0,200) : '(none found even deep)';
+          }
+          return deepFind();
+        }""")
+        print("\nfirst deep row sample:\n" + sample)
     return 0
 
 
