@@ -149,27 +149,60 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
 #     <th role="rowheader" data-label="...">          ← the Name cell + link
 #     <td data-label="Place of Service"> ...          ← one cell per column
 #   record link href is /lightning/r/<id>/view (no object segment).
+#
+# Lightning renders the datatable inside OPEN shadow roots (the diagnostic found
+# 31 shadow hosts; document.querySelectorAll saw 0 rows while a shadow-piercing
+# walk and Playwright locators both saw all of them). So every query here walks
+# into element.shadowRoot — a plain querySelectorAll does not cross that boundary
+# and silently finds nothing. innerText already reports text across the composed
+# tree, with textContent as a fallback for anything not laid out.
+#
+# _DQA is a shadow-piercing querySelectorAll('*' + sel) over a root; shared by the
+# extractor and the row counter so they agree on what a "row" is.
+_DQA_JS = r"""
+  const _dqa = (root, sel) => {
+    const out = []; const seen = new Set();
+    (function walk(r) {
+      try { r.querySelectorAll(sel).forEach(e => out.push(e)); } catch (e) {}
+      let kids; try { kids = r.querySelectorAll('*'); } catch (e) { kids = []; }
+      kids.forEach(e => {
+        if (e.shadowRoot && !seen.has(e.shadowRoot)) { seen.add(e.shadowRoot); walk(e.shadowRoot); }
+      });
+    })(root);
+    return out;
+  };
+  const _isId = s => !!s && /^[a-zA-Z0-9]{15,18}$/.test(s);
+"""
+
 _TABLE_JS = r"""() => {
-  const rows = [...document.querySelectorAll('tr[data-row-key-value]')];
+""" + _DQA_JS + r"""
+  const rows = _dqa(document, 'tr[data-row-key-value]');
   return rows.map(tr => {
     const id = tr.getAttribute('data-row-key-value');
     const cols = {};
-    tr.querySelectorAll('[data-label]').forEach(c => {
+    _dqa(tr, '[data-label]').forEach(c => {
       const label = c.getAttribute('data-label');
-      const text = (c.innerText || '').trim();
+      const text = (c.innerText || c.textContent || '').trim();
       if (label && !(label in cols)) cols[label] = text;
     });
-    const header = tr.querySelector('th[role="rowheader"]');
-    const link = tr.querySelector('a[href*="/lightning/r/"]');
-    const name = (header && header.innerText.trim()) ||
-                 (link && (link.getAttribute('title') || link.innerText.trim())) || '';
+    const header = _dqa(tr, 'th[role="rowheader"]')[0];
+    const link = _dqa(tr, 'a[href*="/lightning/r/"]')[0];
+    const name = (header && (header.innerText || header.textContent || '').trim()) ||
+                 (link && (link.getAttribute('title') || (link.innerText || link.textContent || '').trim())) || '';
     const href = link ? link.getAttribute('href') : null;
     return { id, name, href, cols };
-  }).filter(r => r.id && /^[a-zA-Z0-9]{15,18}$/.test(r.id));
+  }).filter(r => _isId(r.id));
 }"""
 
 
-_ROW_COUNT_JS = "() => document.querySelectorAll('tr[data-row-key-value]').length"
+# Count only real data rows (not the HEADER row, whose key is "HEADER"), piercing
+# shadow DOM the same way the extractor does — so _wait_for_rows waits for actual
+# records and an empty list view times out instead of counting its header.
+_ROW_COUNT_JS = r"""() => {
+""" + _DQA_JS + r"""
+  return _dqa(document, 'tr[data-row-key-value]')
+    .filter(tr => _isId(tr.getAttribute('data-row-key-value'))).length;
+}"""
 
 
 async def _wait_for_rows(page, timeout_ms: int = 50_000) -> int:
