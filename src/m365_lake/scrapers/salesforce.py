@@ -194,7 +194,13 @@ _DQA_JS = r"""
   const _dqa = (root, sel) => {
     const out = []; const seen = new Set();
     (function walk(r) {
+      if (!r) return;
       try { r.querySelectorAll(sel).forEach(e => out.push(e)); } catch (e) {}
+      // The root passed in may ITSELF be a shadow host, and a host's own shadow
+      // content appears in neither querySelectorAll(sel) nor querySelectorAll('*'),
+      // so descending only through children would miss all of it. Invisible when
+      // called on document (never a host); fatal when called on an element.
+      if (r.shadowRoot && !seen.has(r.shadowRoot)) { seen.add(r.shadowRoot); walk(r.shadowRoot); }
       let kids; try { kids = r.querySelectorAll('*'); } catch (e) { kids = []; }
       kids.forEach(e => {
         if (e.shadowRoot && !seen.has(e.shadowRoot)) { seen.add(e.shadowRoot); walk(e.shadowRoot); }

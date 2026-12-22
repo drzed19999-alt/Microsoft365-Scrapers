@@ -75,9 +75,11 @@ SECTIONS_JS = r"""() => {
 """ + _DQA_JS + _DEEP_TEXT_JS + r"""
   return _dqa(document, 'records-record-layout-section').map(sec => {
     const items = _dqa(sec, 'records-record-layout-item');
-    const head = _dqa(sec, 'h3')[0] || _dqa(sec, 'button')[0];
+    const head = _dqa(sec, 'h3')[0] || _dqa(sec, 'h2')[0]
+              || _dqa(sec, '[role="heading"]')[0] || _dqa(sec, 'button')[0];
     return {
       title: head ? _deepText(head).slice(0, 60) : '(untitled)',
+      via: head ? head.tagName.toLowerCase() : '-',
       fields: items.length,
     };
   });
@@ -216,7 +218,20 @@ async def main() -> int:
             if height == last and i > 3:
                 break
             last = height
-        print(f"  settled: {cards} article cards\n")
+        print(f"  bottom-scroll settled: {cards} article cards")
+
+        # Each card loads its own rows only when it comes into view, so walk
+        # them one at a time - scrolling to the bottom is not enough.
+        count_js = "(() => {" + _DQA_JS + " return _dqa(document, 'article').length; })()"
+        ncards = await page.evaluate(count_js)
+        for i in range(ncards):
+            await page.evaluate(
+                "(i) => {" + _DQA_JS +
+                " const c = _dqa(document, 'article')[i];"
+                " if (c) c.scrollIntoView({block: 'center'}); }", i)
+            await page.wait_for_timeout(450)
+        await page.wait_for_timeout(2500)
+        print(f"  walked {ncards} cards into view\n")
 
         counts = await page.evaluate(PROBE_JS, CANDIDATES)
         print("=== structure counts (shadow-piercing) ===")
@@ -226,7 +241,7 @@ async def main() -> int:
         secs = await page.evaluate(SECTIONS_JS)
         print(f"\n=== layout sections ({len(secs)}) ===")
         for sec in secs:
-            print(f"  {sec['fields']:>3} fields  {sec['title']}")
+            print(f"  {sec['fields']:>3} fields  [{sec['via']}] {sec['title']}")
 
         fields = await page.evaluate(FIELDS_JS)
         filled = [f for f in fields if f[1]]
