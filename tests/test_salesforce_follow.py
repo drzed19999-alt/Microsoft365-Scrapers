@@ -106,16 +106,18 @@ class FollowRoundsTests(unittest.TestCase):
         def linked(account_id, only_, parents):
             return batches.pop(0) if batches else []
 
-        async def run(page, ctx, origin, fh, refs, report, what, folders):
+        async def run(page, ctx, origin, fh, refs, report, what, folders, **kw):
             calls.append([r[0] for r in refs])
             return [r[0] for r in refs if not r[0].startswith("bad")]
 
         ctx = SimpleNamespace(account_id="acme", max_items=max_items)
         with patch.object(sf, "_linked_records", linked), \
              patch.object(sf, "_run_records", run), \
-             patch.object(sf.ui, "step"), patch.object(sf.ui, "ok"), patch.object(sf.ui, "info"):
+             patch.object(sf.ui, "step") as step, patch.object(sf.ui, "ok"), \
+             patch.object(sf.ui, "info"):
             asyncio.run(sf._follow_links(None, ctx, ORG, "", ScrapeReport(source="salesforce"),
                                          set(), only, ()))
+        self.steps = [c.args[1] for c in step.call_args_list]
         return calls
 
     @staticmethod
@@ -134,6 +136,12 @@ class FollowRoundsTests(unittest.TestCase):
         calls = self._run([self._refs("a"), self._refs("b")], only={"001P"})
         self.assertEqual(calls, [["a"]])
 
+    def test_log_names_object_less_links_by_id_prefix(self) -> None:
+        refs = [(i, i, "", f"/lightning/r/{i}/view", {})
+                for i in ("005AAAAAAAAAAAAAAA", "005BBBBBBBBBBBBBBB", "00UCCCCCCCCCCCCCCC")]
+        self._run([refs])
+        self.assertIn("(User 2, Event 1)", self.steps[0])
+
     def test_max_items_caps_each_round(self) -> None:
         calls = self._run([self._refs("a", "b", "c")], max_items=2)
         self.assertEqual(calls[0], ["a", "b"])
@@ -142,10 +150,12 @@ class FollowRoundsTests(unittest.TestCase):
 class FakeRecordPage:
     """Answers _scrape_record's scripts the way a loaded record page does."""
 
-    def __init__(self, final_url: str, data: dict):
+    def __init__(self, final_url: str, data: dict, layout: int = 1):
         self.url = ""
         self._final = final_url
         self._data = data
+        self._layout = layout
+        self.layout_polls = 0
         self.context = SimpleNamespace(request=SimpleNamespace(get=AsyncMock()))
 
     async def goto(self, url, **kw):
@@ -156,7 +166,8 @@ class FakeRecordPage:
 
     async def evaluate(self, script, *args):
         if script is sf._LAYOUT_COUNT_JS:
-            return 1
+            self.layout_polls += 1
+            return self._layout
         if script is sf._ARTICLE_COUNT_JS:
             return 0
         if script is sf._RECORD_JS:
@@ -193,6 +204,48 @@ class FollowedRecordTests(unittest.TestCase):
         asyncio.run(sf._scrape_record(page, ctx, ORG, "", rec,
                                       ScrapeReport(source="salesforce"), folders))
         self.assertEqual(ingest.post_folder.await_count, 1)
+
+
+class UnreadLayoutTests(unittest.TestCase):
+    """User and Event pages have no field layout: flag them, and stop waiting 16s."""
+
+    def test_flagged_warned_once_and_waits_less_after_three(self) -> None:
+        ingest = SimpleNamespace(post_item=AsyncMock(), post_folder=AsyncMock())
+        ctx = SimpleNamespace(account_id="acme", display_name="acme", ingest=ingest)
+        misses: dict = {}
+        polls = []
+        with patch.object(sf.ui, "warn") as warn:
+            for n in range(5):
+                rid = f"005{n:015d}"
+                page = FakeRecordPage(f"{ORG}/lightning/r/User/{rid}/view",
+                                      {"sections": [], "lists": [], "docs": []}, layout=0)
+                asyncio.run(sf._scrape_record(page, ctx, ORG, "", (rid, "U", "", f"/lightning/r/{rid}/view", {}),
+                                              ScrapeReport(source="salesforce"), {"User"}, misses))
+                polls.append(page.layout_polls)
+        self.assertEqual(polls, [40, 40, 40, 8, 8])
+        self.assertEqual(warn.call_count, 1)
+        self.assertIn("User pages", warn.call_args.args[1])
+        self.assertIs(ingest.post_item.await_args.args[0]["raw_meta"]["layout_read"], False)
+
+    def test_a_page_with_a_layout_resets_the_count(self) -> None:
+        ingest = SimpleNamespace(post_item=AsyncMock(), post_folder=AsyncMock())
+        ctx = SimpleNamespace(account_id="acme", display_name="acme", ingest=ingest)
+        misses = {"003": 2}
+        page = FakeRecordPage(f"{ORG}/lightning/r/Contact/003A/view",
+                              {"sections": [], "lists": [], "docs": []}, layout=5)
+        asyncio.run(sf._scrape_record(page, ctx, ORG, "", ("003AAAAAAAAAAAAAAA", "C", "Contact", "/x", {}),
+                                      ScrapeReport(source="salesforce"), {"Contact"}, misses))
+        self.assertEqual(misses["003"], 0)
+        self.assertIs(ingest.post_item.await_args.args[0]["raw_meta"]["layout_read"], True)
+
+
+class ListCellTests(unittest.TestCase):
+    def test_inline_edit_label_is_not_a_value(self) -> None:
+        c = sf._clean_cell
+        self.assertEqual(c("Phone", "Edit Phone"), "")
+        self.assertEqual(c("Phone", "602-544-2273 Edit Phone"), "602-544-2273")
+        self.assertEqual(c("Fax", "(817) 423-5122"), "(817) 423-5122")
+        self.assertEqual(c("Fax", "Edit Phone"), "Edit Phone")        # another column's label
 
 
 class DownloadKeepsDocumentIdTests(unittest.TestCase):

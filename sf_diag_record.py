@@ -9,6 +9,11 @@ them, and dumps the page so the rest can be pinned by eye.
 Run on the box:
   & "$env:USERPROFILE\Microsoft365-Scrapers\.venv\Scripts\python.exe" \
       "$env:USERPROFILE\Microsoft365-Scrapers\sf_diag_record.py"
+  ... sf_diag_record.py "Iyengar"        # a stored record by name
+  ... sf_diag_record.py --object User    # the first stored record of an object
+
+For a page whose fields the scraper cannot read (User, Event), the census of
+custom elements and the SLDS label/value pairs are what to pin from.
 """
 from __future__ import annotations
 
@@ -112,6 +117,46 @@ FILES_JS = r"""() => {
   return out.slice(0, 50);
 }"""
 
+# Every custom element on the page, through the shadow roots. When a page does
+# not use records-record-layout-item, this is what says what it uses instead.
+CENSUS_JS = r"""() => {
+""" + _DQA_JS + r"""
+  const counts = {};
+  for (const e of _dqa(document, '*')) {
+    const t = e.tagName.toLowerCase();
+    if (t.indexOf('-') > 0) counts[t] = (counts[t] || 0) + 1;
+  }
+  return Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 70);
+}"""
+
+# The design system's own label/value markup, and <dt>/<dd> pairs - the two
+# other shapes Lightning detail panels are built from.
+PAIRS_JS = r"""() => {
+""" + _DQA_JS + _DEEP_TEXT_JS + r"""
+  const slds = [];
+  for (const fe of _dqa(document, '.slds-form-element')) {
+    const l = _dqa(fe, '.slds-form-element__label')[0];
+    const v = _dqa(fe, '.slds-form-element__static')[0] || _dqa(fe, '.slds-form-element__control')[0];
+    if (!l && !v) continue;
+    const host = fe.getRootNode && fe.getRootNode().host;
+    slds.push([l ? _deepText(l).slice(0, 40) : '', v ? _deepText(v).slice(0, 70) : '',
+               host ? host.tagName.toLowerCase() : 'document']);
+  }
+  const dl = [];
+  for (const dt of _dqa(document, 'dt')) {
+    const dd = dt.nextElementSibling;
+    dl.push([_deepText(dt).slice(0, 40), dd ? _deepText(dd).slice(0, 70) : '']);
+  }
+  return {slds: slds.slice(0, 80), dl: dl.slice(0, 60)};
+}"""
+
+TEXT_JS = r"""(name) => {
+""" + _DEEP_TEXT_JS + r"""
+  const t = _deepText(document.body);
+  const i = name ? t.indexOf(name) : -1;
+  return {title: document.title, sample: t.slice(i > 0 ? i : 0, (i > 0 ? i : 0) + 1600)};
+}"""
+
 CANDIDATES = [
     "records-record-layout-item",
     ".test-id__field-label",
@@ -128,10 +173,16 @@ CANDIDATES = [
     "table",
     "tr[data-row-key-value]",
     "a[href*='/lightning/r/']",
+    ".slds-form-element",
+    ".slds-form-element__label",
+    ".slds-form-element__static",
+    "force-record-layout-item",
+    "records-highlights2",
+    "records-highlights-details-item",
 ]
 
 
-def _pick_record(arg: str | None) -> tuple[str, str] | None:
+def _pick_record(arg: str | None, obj: str | None = None) -> tuple[str, str] | None:
     """Take an Account record from the lake, or use the url passed on argv."""
     if arg and arg.startswith(("/", "http")):
         return ("(from argv)", arg)
@@ -140,6 +191,20 @@ def _pick_record(arg: str | None) -> tuple[str, str] | None:
         return None
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     try:
+        if obj:
+            hit = con.execute(
+                "SELECT item_id, subject, raw_meta_json FROM items "
+                "WHERE account_id=? AND source='salesforce' AND folder_id=? LIMIT 1",
+                (ACCOUNT, obj),
+            ).fetchone()
+            if not hit:
+                print(f"no stored {obj} record")
+                return None
+            try:
+                meta = json.loads(hit[2] or "{}")
+            except Exception:
+                meta = {}
+            return (hit[1] or hit[0], meta.get("record_url") or f"/lightning/r/{hit[0]}/view")
         if arg:  # a record name - find it among what we already scraped
             hits = con.execute(
                 "SELECT item_id, subject, folder_id, raw_meta_json FROM items "
@@ -207,7 +272,9 @@ async def main() -> int:
         print(f"session ok, home: {page.url}\n")
 
         # Pick a record we already stored, so this never depends on a list view.
-        rec = _pick_record(sys.argv[1] if len(sys.argv) > 1 else None)
+        argv = sys.argv[1:]
+        obj = argv[1] if len(argv) > 1 and argv[0] == "--object" else None
+        rec = _pick_record(None if obj else (argv[0] if argv else None), obj)
         if rec is None:
             print("no stored Account record and no url argument - pass one:")
             print("  sf_diag_record.py /lightning/r/Account/001.../view")
@@ -272,12 +339,30 @@ async def main() -> int:
             for text, href in r["anchors"]:
                 print(f"      {text!r:46} {href}")
 
+        census = await page.evaluate(CENSUS_JS)
+        print(f"\n=== custom elements on the page ({len(census)} kinds, most frequent first) ===")
+        for tag, n in census:
+            print(f"  {n:>5}  {tag}")
+
+        pairs = await page.evaluate(PAIRS_JS)
+        print(f"\n=== SLDS label/value pairs ({len(pairs['slds'])}) ===")
+        for lab, val, host in pairs["slds"]:
+            print(f"  {lab!r:42} = {val!r:72} in <{host}>")
+        print(f"\n=== dt/dd pairs ({len(pairs['dl'])}) ===")
+        for lab, val in pairs["dl"]:
+            print(f"  {lab!r:42} = {val!r}")
+
+        text = await page.evaluate(TEXT_JS, name if not name.startswith("(") else "")
+        print(f"\n=== page title: {text['title']!r} ===")
+        print("=== text from the record's name on ===")
+        print(text["sample"])
+
         files = await page.evaluate(FILES_JS)
         print(f"\n=== files / attachments ({len(files)}) ===")
         for why, name, href in files:
             print(f"  [{why:8}] {name!r:40} {href}")
 
-        out = paths().logs / f"{ACCOUNT}-salesforce-record-account.html"
+        out = paths().logs / f"{ACCOUNT}-salesforce-record-{(obj or 'account').lower()}.html"
         try:
             out.write_text(await page.content(), encoding="utf-8", errors="replace")
             print(f"\ndumped: {out.name}")

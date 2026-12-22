@@ -46,20 +46,28 @@ def main() -> int:
         except Exception:
             meta = {}
         obj = meta.get("object") or r["folder_id"] or "?"
-        slot = per.setdefault(obj, [0, 0])
+        slot = per.setdefault(obj, [0, 0, 0, 0])
         slot[0] += 1
         if meta.get("deep"):
             slot[1] += 1
             deep_rows.append((r, meta))
+            n = len(meta.get("fields") or {})
+            if n:
+                slot[2] += 1
+                slot[3] += n
 
     total = len(rows)
     done = sum(v[1] for v in per.values())
+    # "detail" only says the page was opened. Whether its fields were READ is
+    # what matters: a page laid out differently opens fine and yields nothing.
     print(f"=== record detail progress: {done}/{total} "
           f"({100 * done / total if total else 0:.1f}%) ===")
+    print(f"  {'object':<22} {'opened':>11}   {'with fields':>11}  avg")
     for obj in sorted(per):
-        have, deep = per[obj]
-        bar = "#" * int(20 * deep / have) if have else ""
-        print(f"  {obj:<14} {deep:>5}/{have:<5} {bar}")
+        have, deep, with_fields, nfields = per[obj]
+        avg = nfields / with_fields if with_fields else 0
+        flag = "   <- opened, but NO fields read" if deep and not with_fields else ""
+        print(f"  {obj:<22} {deep:>5}/{have:<5}   {with_fields:>5}/{deep:<5}  {avg:>3.0f}{flag}")
     nfiles = sum(c for c, _ in atts.values())
     nbytes = sum(b for _, b in atts.values())
     print(f"\n  files stored: {nfiles} across {len(atts)} record(s), "

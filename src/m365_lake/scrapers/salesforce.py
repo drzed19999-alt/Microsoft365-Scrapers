@@ -471,6 +471,21 @@ async def _switch_to_view(page, label: str) -> bool:
         return False
 
 
+def _clean_cell(label: str, value: str) -> str:
+    """Drop the inline-edit button's label from a list cell.
+
+    An empty editable cell renders only its pencil button, whose accessible
+    text is "Edit <column>" - so a blank Phone was stored as "Edit Phone".
+    """
+    v = (value or "").strip()
+    tail = f"Edit {label}"
+    if v == tail:
+        return ""
+    if v.endswith(" " + tail):
+        v = v[: -len(tail) - 1].rstrip()
+    return v
+
+
 async def _ingest_rows(ctx, obj, origin, view, rows, seen, report) -> int:
     """Post the not-yet-seen rows for one object; return how many were new."""
     new = 0
@@ -479,7 +494,7 @@ async def _ingest_rows(ctx, obj, origin, view, rows, seen, report) -> int:
         if rid in seen:
             report.items_skipped += 1
             continue
-        cols = r.get("cols") or {}
+        cols = {k: _clean_cell(k, v) for k, v in (r.get("cols") or {}).items()}
         body = "\n".join(f"{k}: {v}" for k, v in cols.items() if v)
         await ctx.ingest.post_item({
             "account_id": ctx.account_id,
@@ -838,6 +853,16 @@ def _records_to_deepen(account_id: str, redo: bool,
 
 _SF_REF = re.compile(r"/lightning/r/(?:([A-Za-z0-9_]+)/)?([a-zA-Z0-9]{15,18})/view")
 
+# Standard objects' id prefixes - the same in every org. Only for the log: what
+# an object-less link (/lightning/r/<id>/view) points at is read from the page.
+_KEY_PREFIX = {"001": "Account", "003": "Contact", "005": "User", "006": "Opportunity",
+               "00Q": "Lead", "00T": "Task", "00U": "Event", "500": "Case",
+               "801": "Order", "00G": "Group", "701": "Campaign"}
+
+# After this many records of one id prefix in a row show no field layout, stop
+# waiting the full 16s for it: that kind of page is built differently.
+_LAYOUT_MISSES = 3
+
 
 def _lake_rows(account_id: str, sql: str) -> list[tuple]:
     """Read-only rows from the lake; the ingest server owns every write."""
@@ -963,7 +988,7 @@ _SF_URL_OBJ = re.compile(r"/lightning/r/([A-Za-z0-9_]+)/[a-zA-Z0-9]{15,18}/view"
 
 
 async def _scrape_record(page, ctx, origin: str, file_host: str, rec, report,
-                         folders: set | None = None) -> None:
+                         folders: set | None = None, misses: dict | None = None) -> None:
     """Open one record page and store its fields, related lists and files."""
     rid, name, obj, path, meta = rec
     url = path if path.startswith("http") else origin + path
@@ -974,10 +999,28 @@ async def _scrape_record(page, ctx, origin: str, file_host: str, rec, report,
 
     # Poll for the layout rather than waiting a fixed slice: most records paint
     # well inside a second, and at 22k records every spare second is six hours.
-    for _ in range(40):
-        if await page.evaluate(_LAYOUT_COUNT_JS):
+    # User and Event pages are not built from records-record-layout-item, so
+    # the full 16s wait finds nothing on every one of them. Once a kind of page
+    # has missed a few times running, give it ~3s - enough for a slow record of
+    # a kind that does have the layout, not 16s for one that never will.
+    kind = rid[:3]
+    misses = misses if misses is not None else {}
+    tries = 8 if misses.get(kind, 0) >= _LAYOUT_MISSES else 40
+    layout = 0
+    for _ in range(tries):
+        layout = await page.evaluate(_LAYOUT_COUNT_JS)
+        if layout:
             break
         await page.wait_for_timeout(400)
+    if layout:
+        misses[kind] = 0
+    else:
+        misses[kind] = misses.get(kind, 0) + 1
+        if misses[kind] == _LAYOUT_MISSES:
+            what = _KEY_PREFIX.get(kind, f"{kind}\u2026")
+            ui.warn(SOURCE, f"  \u21b3 {what} pages: no field layout on {_LAYOUT_MISSES} in a row. "
+                            "Saving their related lists; their fields need this page type "
+                            "pinned (sf_diag_record.py --object). Waiting less from here.")
 
     # A record reached through a link may not say what it is until Lightning
     # rewrites the URL. Give it a folder of its own so the viewer can list it.
@@ -1079,20 +1122,24 @@ async def _scrape_record(page, ctx, origin: str, file_host: str, rec, report,
             "sections": sections,
             "related": related,
             "files": [{"document_id": d, "title": t} for d, t in docs.items()],
+            # False when the page had no field layout we know how to read, so
+            # these can be found and redone once that page type is pinned.
+            "layout_read": bool(layout),
         },
     })
     report.items_updated += 1
 
 
 async def _run_records(page, ctx, origin: str, file_host: str, recs, report,
-                       what: str, folders: set | None = None) -> list[str] | None:
+                       what: str, folders: set | None = None,
+                       misses: dict | None = None) -> list[str] | None:
     """Open each record in turn. The ids done, or None if the session died."""
     total = len(recs)
     started = time.monotonic()
     done_ids: list[str] = []
     for done, rec in enumerate(recs, start=1):
         try:
-            await _scrape_record(page, ctx, origin, file_host, rec, report, folders)
+            await _scrape_record(page, ctx, origin, file_host, rec, report, folders, misses)
             done_ids.append(rec[0])
         except _SessionExpired:
             msg = (f"session expired after {done - 1} of {total} {what}. "
@@ -1124,6 +1171,7 @@ async def _deep_pass(page, ctx, origin: str, report) -> None:
                                  objects=objects, match=match)
     file_host = origin.replace("lightning.force.com", "file.force.com")
     folders = _existing_folders(ctx.account_id)
+    misses: dict[str, int] = {}
 
     done_ids: list[str] = []
     if not pending:
@@ -1139,7 +1187,7 @@ async def _deep_pass(page, ctx, origin: str, report) -> None:
             scope += f" matching {ctx.deep_match!r}"
         ui.step(SOURCE, f"record detail: opening {len(pending)} record(s){scope}")
         got = await _run_records(page, ctx, origin, file_host, pending, report,
-                                 "records", folders)
+                                 "records", folders, misses=misses)
         if got is None:
             return
         done_ids = got
@@ -1148,7 +1196,7 @@ async def _deep_pass(page, ctx, origin: str, report) -> None:
         # A spot check follows only the records it just opened, one hop.
         await _follow_links(page, ctx, origin, file_host, report, folders,
                             only=set(done_ids) if match else None,
-                            parent_objects=objects)
+                            parent_objects=objects, misses=misses)
 
 
 # How far to chase links in one run. Each round opens what the previous round's
@@ -1158,7 +1206,8 @@ _FOLLOW_ROUNDS = 3
 
 
 async def _follow_links(page, ctx, origin: str, file_host: str, report, folders: set,
-                        only: set | None, parent_objects: tuple[str, ...]) -> None:
+                        only: set | None, parent_objects: tuple[str, ...],
+                        misses: dict | None = None) -> None:
     """Save the records the related lists point at that no list view held.
 
     A record's related lists link Users, Orders, Kit Orders and records from
@@ -1177,11 +1226,12 @@ async def _follow_links(page, ctx, origin: str, file_host: str, report, folders:
             return
         kinds: dict[str, int] = {}
         for r in refs:
-            kinds[r[2] or "?"] = kinds.get(r[2] or "?", 0) + 1
+            k = r[2] or _KEY_PREFIX.get(r[0][:3], f"{r[0][:3]}\u2026")
+            kinds[k] = kinds.get(k, 0) + 1
         mix = ", ".join(f"{k} {n}" for k, n in sorted(kinds.items(), key=lambda kv: -kv[1]))
         ui.step(SOURCE, f"linked records, round {rnd}: opening {len(refs)} ({mix})")
         got = await _run_records(page, ctx, origin, file_host, refs, report,
-                                 "linked records", folders)
+                                 "linked records", folders, misses=misses)
         if got is None:
             return
         failed |= {r[0] for r in refs} - set(got)

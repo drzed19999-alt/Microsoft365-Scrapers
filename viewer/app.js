@@ -481,7 +481,15 @@ const SF_MAX_COLS = 12;
 // are missing, so it still fills the table.
 function sfCells(it){
   const m = it.raw_meta || {};
-  return Object.assign({}, m.fields || {}, m.columns || {});
+  const cells = Object.assign({}, m.fields || {}, m.columns || {});
+  // Records listed before the scraper learned this carry "Edit Phone" for a
+  // blank Phone - the inline-edit button's label, not a value.
+  for (const [k, val] of Object.entries(cells)){
+    const tail = "Edit " + k;
+    if (val === tail) cells[k] = "";
+    else if (typeof val === "string" && val.endsWith(" " + tail)) cells[k] = val.slice(0, -tail.length - 1).trim();
+  }
+  return cells;
 }
 
 function sfColumns(items){
@@ -599,6 +607,15 @@ function renderSfRecord(item, source){
       box.appendChild(grid);
       left.appendChild(box);
     }
+  } else if (meta.deep){
+    // Opened, but laid out unlike a normal record page (Users, Events), so no
+    // fields were read. Say that - "list view only" would be false - and leave
+    // out the raw body, which only repeats the related lists beside it.
+    const kind = esc(sfTabLabel({ folder_id: meta.object || item.folder_id || "Record", name: "" }));
+    left.appendChild(el("div","sf-nodetail",
+      `This page was opened, but ${kind} pages lay their fields out differently from other `
+      + `records, so its fields have not been read yet.`
+      + ((meta.related || []).length ? " What it links to is on the right." : "")));
   } else {
     left.appendChild(el("div","sf-nodetail",
       "No record detail stored yet — this record came from the list view only. "
@@ -685,7 +702,7 @@ function sfSectionsFromBody(body, meta){
 // ("Accounts & Facilities", "Contacts", ...). In Salesforce mode the folders
 // aside is laid out as that bar.
 const SF_LABELS = { Account:"Accounts", Contact:"Contacts", Lead:"Leads",
-  Opportunity:"Opportunities", Case:"Cases", Task:"Tasks", User:"Users" };
+  Opportunity:"Opportunities", Case:"Cases", Task:"Tasks", User:"Users", Event:"Events" };
 
 function sfTabLabel(f){
   // The scraper stores the org's own tab label as the folder name. Data from
