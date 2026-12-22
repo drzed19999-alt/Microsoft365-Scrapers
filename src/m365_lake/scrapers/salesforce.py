@@ -9,8 +9,7 @@ opened Salesforce once in the bridged browser so the sid cookie exists.
 For each standard object it opens the list view and pulls the UNION of every
 list view the user has (My Accounts, Commercial, …), deduped by record id — the
 fullest set reachable without creating anything in the org, since this tenant
-exposes no "All" system view. If an "All …" view does exist it is complete on
-its own and is used alone. Two Lightning facts were pinned from the real
+exposes no "All" system view. Two Lightning facts were pinned from the real
 biodesix DOM, not guessed:
   * the datatable renders inside OPEN shadow DOM, so every row query pierces
     element.shadowRoot (plain querySelectorAll sees nothing) — see _TABLE_JS;
@@ -356,30 +355,46 @@ async def _collect_rows(page, budget: int | None, max_seconds: float = 600.0) ->
     return rows[:budget] if budget is not None else rows
 
 
+def _looks_like_view_name(text: str) -> bool:
+    """A list-view name is one short line; a record row is long and multi-line."""
+    return bool(text) and "\n" not in text and len(text) <= 60
+
+
 async def _open_picker(page) -> list[str]:
     """Open the list-view picker and return its option labels ([] on failure).
 
-    Deliberately close-then-open on every call. Enumerating the views leaves the
-    menu animating shut, so a bare re-click could toggle it back closed or read a
-    stale, empty option list — which silently skipped the first view of every
-    object ("My Accounts"). Polling for an option to exist, after forcing a known
-    closed state, makes it deterministic.
+    Two traps, both hit live:
+      * Close-then-open every time. Enumerating leaves the menu animating shut, so
+        a bare re-click could toggle it back closed or read a stale, empty list —
+        which silently skipped the first view of every object ("My Accounts").
+      * Only options that APPEAR after the click belong to the picker. The Task
+        list renders its records as role=option in a split view, and reading every
+        option on the page turned 26 task records into 26 bogus "views".
     """
+    import time as _t
+
     opts = page.get_by_role("option")
     for attempt in (1, 2, 3):
         try:
             with contextlib.suppress(Exception):
                 await page.keyboard.press("Escape")
                 await page.wait_for_timeout(400)
+            try:
+                before = {t.strip() for t in await opts.all_inner_texts()}
+            except Exception:
+                before = set()
             btn = page.get_by_role("button", name=_VIEW_PICKER_NAME)
             if await btn.count() == 0:
                 return []
             await btn.first.click(timeout=5000)
-            with contextlib.suppress(Exception):
-                await opts.first.wait_for(timeout=5000)
-            texts = [t.strip() for t in await opts.all_inner_texts() if t.strip()]
-            if texts:
-                return texts
+            # Poll for options the click actually added.
+            deadline = _t.monotonic() + 5
+            while _t.monotonic() < deadline:
+                texts = [t.strip() for t in await opts.all_inner_texts()]
+                fresh = [t for t in texts if t not in before and _looks_like_view_name(t)]
+                if fresh:
+                    return fresh
+                await page.wait_for_timeout(300)
         except Exception as e:
             log.debug("picker open attempt %d failed: %s", attempt, e)
         await page.wait_for_timeout(800)
@@ -456,8 +471,7 @@ async def _extract_object(page, ctx, obj: str, origin: str, seen: set, budget: i
 
     Salesforce exposes no "All" system view here, and we create nothing in the
     org, so the fullest reachable set is the union of the user's own views (My
-    Accounts, Commercial, …). If an "All …" view does exist it is complete on its
-    own, so we take just that and skip the rest.
+    Accounts, Commercial, …).
     """
     base = f"{origin}/lightning/o/{obj}/list"
     ui.step(SOURCE, f"{obj}: opening list view")
@@ -479,8 +493,11 @@ async def _extract_object(page, ctx, obj: str, origin: str, seen: set, budget: i
     if not views:
         # No picker (or it didn't open): take whatever view loaded by default.
         views = ["(current view)"]
-    all_view = next((v for v in views if v.lower().startswith("all ")), None)
-    targets = [all_view] if all_view else views
+    # Pull EVERY view. There is deliberately no "All …" shortcut: Lead's only
+    # view is "All Open Leads" and Case's is "All Client Services" — names that
+    # start with "All" but are filtered subsets, so trusting them silently
+    # narrowed a pull that is supposed to be complete.
+    targets = views
     ui.info(SOURCE, f"  · {obj}: {len(targets)} view(s) to pull: {', '.join(targets)}")
 
     total_new = 0
