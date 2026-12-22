@@ -172,27 +172,39 @@ _TABLE_JS = r"""() => {
 _ROW_COUNT_JS = "() => document.querySelectorAll('tr[data-row-key-value]').length"
 
 
-async def _wait_for_rows(page, timeout_ms: int = 20_000) -> int:
+async def _wait_for_rows(page, timeout_ms: int = 50_000) -> int:
     """Poll for datatable rows by DOM PRESENCE, not visibility.
 
     Lightning virtualizes rows inside a scroll container, so a row can be in the
     DOM yet have no layout box — which makes Playwright's default visible-state
     wait time out even though page.content() (and our extractor) see it fine.
     Counting with the same query the extractor uses is the condition we actually
-    care about, and polling also gives a slow list view time to paint.
+    care about.
+
+    Measured on the biodesix tenant, the datatable can take ~21s to paint (and
+    more on a loaded box), so the timeout is generous. A heartbeat logs the wait
+    and the exact moment rows appear, so the real render time is visible in the
+    run instead of guessed.
     """
     import time as _t
 
-    deadline = _t.monotonic() + timeout_ms / 1000
+    start = _t.monotonic()
+    deadline = start + timeout_ms / 1000
+    next_beat = start + 6
     while True:
         try:
             n = int(await page.evaluate(_ROW_COUNT_JS))
         except Exception:
             n = 0
         if n > 0:
+            ui.info(SOURCE, f"  · rows appeared after {int(_t.monotonic() - start)}s ({n} in DOM)")
             return n
-        if _t.monotonic() >= deadline:
+        now = _t.monotonic()
+        if now >= deadline:
             return 0
+        if now >= next_beat:
+            ui.info(SOURCE, f"  · waiting for rows… ({int(now - start)}s)")
+            next_beat = now + 6
         await page.wait_for_timeout(600)
 
 
