@@ -234,6 +234,7 @@ async function fetchItems(){
 async function loadItems(append=false){
   if (!state.accountId || (!state.source && !state.searchAll)) return;
   const box = $("#items");
+  syncSfMode(false);          // same reason: the list is hidden while a record is open
   if (!append) box.innerHTML = `<div class="loading">Loading…</div>`;
   let items;
   try { items = await fetchItems(); }
@@ -296,14 +297,19 @@ function renderItemRow(it){
 
 // ---------- Reading pane ----------
 async function loadItem(source, itemId){
-  const box = $("#reading"); box.innerHTML = `<div class="loading">Loading…</div>`;
+  const box = $("#reading");
+  // Show the pane BEFORE writing anything into it. In Salesforce mode the
+  // reading pane is display:none until sf-open, so every early return below
+  // painted its message into a hidden element: a blank screen, no error on the
+  // page and nothing in the console either, because the throw was caught.
+  syncSfMode(true);
+  box.innerHTML = `<div class="loading">Loading…</div>`;
   let item;
   try { ({ item } = await api("/item",{ account_id:state.accountId, source, item_id:itemId })); }
   catch(e){ box.innerHTML = `<div class="empty">Error: ${esc(e.message)}</div>`; return; }
   if (!item){
     box.innerHTML = `<div class="pane-pad"><div class="empty">That record is not in the lake
       (source <code>${esc(source)}</code>, id <code>${esc(itemId)}</code>).</div></div>`;
-    syncSfMode(true);
     return;
   }
   box.innerHTML = "";
