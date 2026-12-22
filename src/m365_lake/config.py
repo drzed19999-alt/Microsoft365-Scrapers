@@ -249,22 +249,33 @@ def surface_urls(account_id: str, surface: str) -> list[str]:
     if account_type(account_id) != "work" or surface not in ("onedrive", "sharepoint"):
         return [static] if static else []
 
-    hosts = tenant_hosts(account_id)
-    out: list[str] = []
-    host = hosts.get(surface)
+    host = tenant_hosts(account_id).get(surface)
+    direct: list[str] = []
     if host and surface == "onedrive":
         # MySiteRedirect resolves to the signed-in user's own document library
         # without needing to know their /personal/<user>_<tenant>_com slug.
-        out.append(f"https://{host}/_layouts/15/MySite.aspx?MySiteRedirect=AllDocuments")
-        out.append(f"https://{host}/")
+        direct = [
+            f"https://{host}/_layouts/15/MySite.aspx?MySiteRedirect=AllDocuments",
+            f"https://{host}/",
+        ]
     elif host and surface == "sharepoint":
         # The SharePoint start page lists followed/frequent sites; the root site
         # is the fallback when the start page is unavailable.
-        out.append(f"https://{host}/_layouts/15/sharepoint.aspx")
-        out.append(f"https://{host}/")
-    if static:
-        out.append(static)
-    return out
+        direct = [
+            f"https://{host}/_layouts/15/sharepoint.aspx",
+            f"https://{host}/",
+        ]
+
+    fallback = [static] if static else []
+    # Measured against a real tenant, the two launcher routes differ:
+    #   launch/onedrive   DOES still redirect a scraper session correctly onto
+    #                     <tenant>-my.sharepoint.com, so it leads and the
+    #                     tenant hosts are the safety net.
+    #   launch/sharepoint lands on Copilot instead of SharePoint, so the
+    #                     tenant host has to lead there.
+    if surface == "onedrive":
+        return fallback + direct
+    return direct + fallback
 
 
 PROXY_BYPASS = "127.0.0.1,localhost,::1"

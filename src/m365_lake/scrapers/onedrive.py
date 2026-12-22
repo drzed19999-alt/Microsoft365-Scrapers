@@ -13,6 +13,7 @@ import contextlib
 import logging
 import re
 from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
 
 from m365_lake import log_ui as ui
 from m365_lake.browser import CookiesExpired, goto_or_fail, scroll_until_stable
@@ -559,6 +560,15 @@ async def _walk_tree(page, atype, *, entries, path, folder_id, depth, visited, c
                 await _dump_descent_once(page, name)
             await _return_to(page, here, atype)
             continue
+        # A descent that "succeeded" but left us on the view we came from (or on
+        # one already walked) means the grid never really moved. Recursing there
+        # would re-read this level under a deeper name, forever.
+        key = _view_key(page.url)
+        if key == _view_key(here) or key in visited:
+            ui.warn(SOURCE, f"  ↳ {child} did not open a new view; skipping")
+            await _return_to(page, here, atype)
+            continue
+        visited.add(key)
         caps["folders"] -= 1
         ui.info(SOURCE, f"  ↓ entered {child}")
         sub_entries = await _list_entries(page)
@@ -624,8 +634,7 @@ async def _enter_folder(page, name: str, atype: str) -> bool:
     with contextlib.suppress(Exception):
         await target.dispatch_event("dblclick")
     if await _grid_changed(page, before_url, before_first):
-        with contextlib.suppress(Exception):
-            await _reach_file_list(page, atype=atype)
+        await _settle_grid(page)
         return True
     # Fallback: select the row and press Enter.
     with contextlib.suppress(Exception):
@@ -634,10 +643,36 @@ async def _enter_folder(page, name: str, atype: str) -> bool:
             await cb.dispatch_event("click")
             await page.keyboard.press("Enter")
     if await _grid_changed(page, before_url, before_first):
-        with contextlib.suppress(Exception):
-            await _reach_file_list(page, atype=atype)
+        await _settle_grid(page)
         return True
     return False
+
+
+async def _settle_grid(page) -> None:
+    """Wait for the file grid to repaint after moving to another folder.
+
+    NEVER call _reach_file_list() here. Its job is to get back to the TOP of
+    the library, and it does that by clicking 'My files' — so using it after a
+    descent lands us on the root again while the caller still believes it is
+    inside the subfolder. Every level then lists the root's rows, and the
+    walker recurses /Attachments/Attachments/... re-downloading the same files
+    until the depth cap stops it hours later.
+    """
+    with contextlib.suppress(Exception):
+        await _wait_for_list(page, timeout_ms=20_000)
+
+
+def _view_key(url: str) -> str:
+    """Stable identity for a library view, so we can tell folders apart.
+
+    OneDrive addresses a folder with `?id=<server-relative path>`; fall back to
+    the path when that is absent. Query noise (wdOrigin, correlation ids) is
+    dropped so the same folder always yields the same key.
+    """
+    parts = urlsplit(url)
+    qs = {k.lower(): v for k, v in parse_qsl(parts.query)}
+    ident = qs.get("id") or parts.path
+    return "view:" + ident.rstrip("/").lower()
 
 
 async def _return_to(page, url: str, atype: str) -> None:
@@ -646,8 +681,7 @@ async def _return_to(page, url: str, atype: str) -> None:
     except Exception:
         with contextlib.suppress(Exception):
             await page.go_back()
-    with contextlib.suppress(Exception):
-        await _reach_file_list(page, atype=atype)
+    await _settle_grid(page)
     await page.wait_for_timeout(500)
 
 
