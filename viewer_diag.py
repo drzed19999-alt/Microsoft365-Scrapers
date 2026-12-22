@@ -18,6 +18,11 @@ import urllib.request
 
 BASE = "http://127.0.0.1:8765"
 
+# urllib honours the Windows system proxy even for 127.0.0.1, so on a box with
+# a proxy configured every request here came back 407 and the whole report was
+# a lie about the server. Same trap that needs --no-proxy-server for Chromium.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 # Markers a current build has. If the served app.js is missing any of these the
 # browser can only be running something older than the fixes.
 MARKERS = {
@@ -31,7 +36,7 @@ MARKERS = {
 
 def get(path: str) -> tuple[int, bytes]:
     try:
-        with urllib.request.urlopen(BASE + path, timeout=15) as r:
+        with _OPENER.open(BASE + path, timeout=15) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
         return e.code, e.read()
