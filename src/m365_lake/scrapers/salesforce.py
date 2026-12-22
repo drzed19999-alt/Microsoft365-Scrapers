@@ -114,33 +114,152 @@ async def scrape(ctx: ScrapeContext) -> ScrapeReport:
             return report
 
         ui.ok(SOURCE, f"in the org at {page.url.split('?')[0]}")
-        dumped = [await _dump(page, ctx.account_id, "home")]
-
         # Build list-view URLs from where we ACTUALLY landed (my.salesforce.com
         # often redirects to the lightning host), not the candidate we requested.
         origin = "/".join(page.url.split("/")[:3])
-        for obj in _LIST_OBJECTS:
-            url = f"{origin}/lightning/o/{obj}/list?filterName=__Recent"
-            ui.step(SOURCE, f"opening {obj} list view")
-            try:
-                await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
-                await page.wait_for_timeout(5000)
-            except Exception as e:
-                ui.warn(SOURCE, f"  ↳ {obj}: {e}")
-                continue
-            if _looks_like_login(page.url):
-                ui.warn(SOURCE, f"  ↳ {obj}: bounced to sign-in; stopping")
-                break
-            dumped.append(await _dump(page, ctx.account_id, f"list-{obj.lower()}"))
 
-        msg = (
-            "Salesforce is wired and the session reaches the org, but record "
-            f"selectors are not pinned yet. Dumped {len(dumped)} view(s) to "
-            f"{paths().logs}. Pin against these before enabling extraction."
-        )
-        ui.warn(SOURCE, msg)
-        report.errors.append(f"salesforce_not_pinned: {msg}")
+        seen = await ctx.ingest.seen_ids(ctx.account_id, SOURCE) if not ctx.full else set()
+        budget = ctx.max_items
+
+        any_rows = False
+        for obj in _LIST_OBJECTS:
+            if budget is not None and budget <= 0:
+                break
+            got = await _extract_object(page, ctx, obj, origin, seen, budget, report)
+            if got > 0:
+                any_rows = True
+                if budget is not None:
+                    budget -= got
+
+        if not any_rows and not report.errors:
+            msg = (
+                "reached the org but no records rendered in any list view — the "
+                "Recently Viewed lists may be empty. Dumps saved for review."
+            )
+            ui.warn(SOURCE, msg)
+            report.errors.append(f"salesforce_no_rows: {msg}")
         return report
     finally:
         with contextlib.suppress(Exception):
             await page.close()
+
+
+# One pass over the rendered SLDS datatable. Pinned from the real biodesix DOM:
+#   <tr role="row" data-row-key-value="001RP0...">   ← record id on the row
+#     <th role="rowheader" data-label="...">          ← the Name cell + link
+#     <td data-label="Place of Service"> ...          ← one cell per column
+#   record link href is /lightning/r/<id>/view (no object segment).
+_TABLE_JS = r"""() => {
+  const rows = [...document.querySelectorAll('tr[data-row-key-value]')];
+  return rows.map(tr => {
+    const id = tr.getAttribute('data-row-key-value');
+    const cols = {};
+    tr.querySelectorAll('[data-label]').forEach(c => {
+      const label = c.getAttribute('data-label');
+      const text = (c.innerText || '').trim();
+      if (label && !(label in cols)) cols[label] = text;
+    });
+    const header = tr.querySelector('th[role="rowheader"]');
+    const link = tr.querySelector('a[href*="/lightning/r/"]');
+    const name = (header && header.innerText.trim()) ||
+                 (link && (link.getAttribute('title') || link.innerText.trim())) || '';
+    const href = link ? link.getAttribute('href') : null;
+    return { id, name, href, cols };
+  }).filter(r => r.id && /^[a-zA-Z0-9]{15,18}$/.test(r.id));
+}"""
+
+
+async def _collect_rows(page, budget: int | None) -> list[dict]:
+    """Harvest every rendered record row, scrolling to pull in virtualized ones.
+
+    Lightning's datatable recycles off-screen rows, so a row count can stay flat
+    while the actual rows change — we accumulate by record id across scrolls and
+    stop when no new ids appear (not when the count holds).
+    """
+    found: dict[str, dict] = {}
+    stable = 0
+    prev = -1
+    for _ in range(60):
+        for r in await page.evaluate(_TABLE_JS):
+            found[r["id"]] = r
+        if budget is not None and len(found) >= budget:
+            break
+        if len(found) == prev:
+            stable += 1
+            if stable >= 3:
+                break
+        else:
+            stable = 0
+        prev = len(found)
+        cnt = await page.locator("tr[data-row-key-value]").count()
+        if cnt == 0:
+            break
+        with contextlib.suppress(Exception):
+            await page.locator("tr[data-row-key-value]").nth(cnt - 1).scroll_into_view_if_needed(timeout=3000)
+        await page.wait_for_timeout(1000)
+    rows = list(found.values())
+    return rows[:budget] if budget is not None else rows
+
+
+async def _extract_object(page, ctx, obj: str, origin: str, seen: set, budget: int | None, report) -> int:
+    """Open one object's Recently-Viewed list view and ingest its rows."""
+    url = f"{origin}/lightning/o/{obj}/list?filterName=__Recent"
+    ui.step(SOURCE, f"{obj}: opening list view")
+    try:
+        await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+    except Exception as e:
+        ui.warn(SOURCE, f"  ↳ {obj}: nav failed: {e}")
+        report.errors.append(f"{obj}: nav failed: {e}")
+        return 0
+    if _looks_like_login(page.url):
+        ui.warn(SOURCE, f"  ↳ {obj}: bounced to sign-in")
+        report.errors.append(f"{obj}: bounced to sign-in")
+        return 0
+
+    try:
+        await page.wait_for_selector("tr[data-row-key-value]", timeout=15_000)
+    except Exception:
+        await _dump(page, ctx.account_id, f"list-{obj.lower()}-empty")
+        ui.info(SOURCE, f"  ↳ {obj}: no rows rendered (dumped for review)")
+        return 0
+
+    await ctx.ingest.post_folder({
+        "account_id": ctx.account_id,
+        "display_name": ctx.display_name,
+        "source": SOURCE,
+        "folder_id": obj,
+        "name": obj,
+        "full_path": obj,
+    })
+
+    rows = await _collect_rows(page, budget)
+    new = 0
+    for r in rows:
+        rid = r["id"]
+        if rid in seen:
+            report.items_skipped += 1
+            continue
+        cols = r.get("cols") or {}
+        body = "\n".join(f"{k}: {v}" for k, v in cols.items() if v)
+        await ctx.ingest.post_item({
+            "account_id": ctx.account_id,
+            "display_name": ctx.display_name,
+            "source": SOURCE,
+            "item_id": rid,
+            "folder_id": obj,
+            "item_type": obj,
+            "subject": r.get("name") or rid,
+            "body_text": body,
+            "raw_meta": {
+                "object": obj,
+                "record_url": (origin + r["href"]) if r.get("href") else None,
+                "columns": cols,
+            },
+        })
+        seen.add(rid)
+        new += 1
+        report.items_new += 1
+        if budget is not None and new >= budget:
+            break
+    ui.ok(SOURCE, f"  ↳ {obj}: {new} record(s)")
+    return new
