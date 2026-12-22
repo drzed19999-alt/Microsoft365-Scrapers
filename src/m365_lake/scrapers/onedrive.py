@@ -721,7 +721,19 @@ async def _download_row(page, row_key: str, account_id: str) -> dict | None:
     # settling when the next click fires — which shows up as an occasional "no
     # download produced" or a 0-byte file. Retry, clearing menus/overlays between
     # tries, and NEVER accept an empty or zip download (store no bad blob).
-    for attempt in range(3):
+    for attempt in range(4):
+        # Measured on a real tenant: the download control works on a freshly
+        # loaded view and then stops working on that same view once one file
+        # has come down — every later file on the page fails all its retries,
+        # and the first file after the next navigation succeeds again. So if
+        # the in-page retries are exhausted, reload to get a clean view back
+        # rather than losing the file.
+        if attempt == 3:
+            ui.info(SOURCE, "  ↻ reloading the view and retrying the download")
+            if not await _reload_view(page):
+                break
+            if await row.count() == 0:
+                break
         await _dismiss_blocking_layers(page)
         dl = await _attempt_download(page, row)
         # Leave the grid clean so the next file (or retry) starts from a known state.
@@ -756,6 +768,20 @@ async def _download_row(page, row_key: str, account_id: str) -> dict | None:
         }
 
     return None
+
+
+async def _reload_view(page) -> bool:
+    """Reload the current folder view and wait for its grid to come back.
+
+    Stays on the same URL, so the reloaded page is the same folder.
+    """
+    try:
+        await page.reload(wait_until="domcontentloaded", timeout=45_000)
+    except Exception as e:
+        log.debug("view reload failed: %s", e)
+        return False
+    await _settle_grid(page)
+    return True
 
 
 async def _attempt_download(page, row):
