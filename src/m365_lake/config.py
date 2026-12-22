@@ -97,7 +97,10 @@ WORK_ONLY_SOURCES = {"sharepoint", "teams_channels", "forms", "bookings", "plann
 # Work-only stub surfaces whose DOM selectors are not yet pinned; skipped on
 # `--source all` so full scrapes don't fail with stub errors, while still
 # runnable explicitly via `--source <name>` to dump DOM for pinning.
-UNPINNED_WORK_SOURCES = {"forms", "bookings", "planner", "salesforce"}
+# salesforce came off this list once its selectors were pinned and verified
+# against the real org (open Shadow DOM rows + list-view picker): leaving it here
+# meant a "Full pull" silently skipped it.
+UNPINNED_WORK_SOURCES = {"forms", "bookings", "planner"}
 
 LOGIN_REDIRECT_HOSTS = (
     "login.microsoftonline.com",
