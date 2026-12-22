@@ -169,6 +169,33 @@ _TABLE_JS = r"""() => {
 }"""
 
 
+_ROW_COUNT_JS = "() => document.querySelectorAll('tr[data-row-key-value]').length"
+
+
+async def _wait_for_rows(page, timeout_ms: int = 20_000) -> int:
+    """Poll for datatable rows by DOM PRESENCE, not visibility.
+
+    Lightning virtualizes rows inside a scroll container, so a row can be in the
+    DOM yet have no layout box — which makes Playwright's default visible-state
+    wait time out even though page.content() (and our extractor) see it fine.
+    Counting with the same query the extractor uses is the condition we actually
+    care about, and polling also gives a slow list view time to paint.
+    """
+    import time as _t
+
+    deadline = _t.monotonic() + timeout_ms / 1000
+    while True:
+        try:
+            n = int(await page.evaluate(_ROW_COUNT_JS))
+        except Exception:
+            n = 0
+        if n > 0:
+            return n
+        if _t.monotonic() >= deadline:
+            return 0
+        await page.wait_for_timeout(600)
+
+
 async def _collect_rows(page, budget: int | None) -> list[dict]:
     """Harvest every rendered record row, scrolling to pull in virtualized ones.
 
@@ -216,9 +243,7 @@ async def _extract_object(page, ctx, obj: str, origin: str, seen: set, budget: i
         report.errors.append(f"{obj}: bounced to sign-in")
         return 0
 
-    try:
-        await page.wait_for_selector("tr[data-row-key-value]", timeout=15_000)
-    except Exception:
+    if await _wait_for_rows(page) == 0:
         await _dump(page, ctx.account_id, f"list-{obj.lower()}-empty")
         ui.info(SOURCE, f"  ↳ {obj}: no rows rendered (dumped for review)")
         return 0
