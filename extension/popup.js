@@ -1,9 +1,10 @@
 "use strict";
 
-// Every Microsoft host family that mints auth cookies for the surfaces we scrape.
+// Every host family that mints auth cookies for the surfaces we scrape.
 // chrome.cookies.getAll({domain}) also matches subdomains, so these cover
 // outlook.office.com, <tenant>.sharepoint.com, outlook.cloud.microsoft, etc.
 const DOMAINS = [
+  // --- Microsoft 365 ---
   "microsoft.com",
   "microsoftonline.com",
   "office.com",
@@ -16,6 +17,12 @@ const DOMAINS = [
   "onenote.com",
   "msauth.net",
   "msftauth.net",
+  // --- Salesforce (reached via SSO from the M365 app launcher) ---
+  // The Lightning app runs on *.lightning.force.com and the org on
+  // *.my.salesforce.com; both roll up under these two suffixes, and the
+  // session (sid) cookie lives on them. content.force.com serves files.
+  "salesforce.com",
+  "force.com",
 ];
 
 const SERVER = "http://127.0.0.1:8765";

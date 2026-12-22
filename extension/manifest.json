@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "M365 Lake - Session Bridge",
-  "version": "1.0.0",
-  "description": "Hands your already-signed-in Microsoft 365 session to the local M365 Lake scraper, so it never needs its own login.",
+  "version": "1.1.0",
+  "description": "Hands your already-signed-in Microsoft 365 (and SSO'd Salesforce) session to the local M365 Lake scraper, so it never needs its own login.",
   "permissions": ["cookies", "storage"],
   "host_permissions": [
     "https://*.microsoft.com/*",
@@ -17,6 +17,8 @@
     "https://*.onenote.com/*",
     "https://*.msauth.net/*",
     "https://*.msftauth.net/*",
+    "https://*.salesforce.com/*",
+    "https://*.force.com/*",
     "http://127.0.0.1:8765/*"
   ],
   "action": {

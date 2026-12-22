@@ -91,12 +91,13 @@ URLS = {
 }
 
 # Scrapers that only exist for work accounts (auto-skipped for personal MSA).
-WORK_ONLY_SOURCES = {"sharepoint", "teams_channels", "forms", "bookings", "planner"}
+# salesforce is SSO'd from a work/school M365 account, so it belongs here too.
+WORK_ONLY_SOURCES = {"sharepoint", "teams_channels", "forms", "bookings", "planner", "salesforce"}
 
 # Work-only stub surfaces whose DOM selectors are not yet pinned; skipped on
 # `--source all` so full scrapes don't fail with stub errors, while still
 # runnable explicitly via `--source <name>` to dump DOM for pinning.
-UNPINNED_WORK_SOURCES = {"forms", "bookings", "planner"}
+UNPINNED_WORK_SOURCES = {"forms", "bookings", "planner", "salesforce"}
 
 LOGIN_REDIRECT_HOSTS = (
     "login.microsoftonline.com",
@@ -276,6 +277,62 @@ def surface_urls(account_id: str, surface: str) -> list[str]:
     if surface == "onedrive":
         return fallback + direct
     return direct + fallback
+
+
+# --- Salesforce -----------------------------------------------------------
+# Salesforce is a separate product reached through SSO from the M365 app
+# launcher, not an M365 surface, so it has no entry in URLS. Its session (sid)
+# cookie rides in the same storage_state the bridge imports, on the org's own
+# hosts: <org>.my.salesforce.com (the org) and <org>.lightning.force.com (the
+# Lightning app). We discover the org host from those cookies rather than
+# hardcode it, exactly as we do for the SharePoint tenant.
+_SF_LIGHTNING_SUFFIX = ".lightning.force.com"
+_SF_MYDOMAIN_SUFFIX = ".my.salesforce.com"
+
+
+def salesforce_cookie_domains(account_id: str) -> list[str]:
+    """Every Salesforce / Force.com cookie domain in the saved session, deduped.
+
+    Returned for diagnostics as much as for host-building: seeing which domains
+    actually carried over is how we confirm the user opened Salesforce in the
+    bridged browser before sending.
+    """
+    p = paths().storage_state(account_id)
+    if not p.is_file():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    found = set()
+    for c in data.get("cookies") or []:
+        dom = str(c.get("domain") or "").strip().lower().lstrip(".")
+        if dom.endswith("salesforce.com") or dom.endswith("force.com"):
+            found.add(dom)
+    return sorted(found)
+
+
+def salesforce_landing(account_id: str) -> str | None:
+    """Best Lightning landing URL discovered from the session, or None.
+
+    Each suffix carries a leading dot, so a match guarantees a concrete org
+    label in front of it (biodesix.lightning.force.com), never a bare suffix
+    cookie (.force.com) that can't name the org.
+    """
+    domains = salesforce_cookie_domains(account_id)
+
+    def first_with(suffix: str) -> str | None:
+        return next((d for d in domains if d.endswith(suffix)), None)
+
+    lightning = first_with(_SF_LIGHTNING_SUFFIX)
+    if lightning:
+        return f"https://{lightning}/lightning/page/home"
+    mydomain = first_with(_SF_MYDOMAIN_SUFFIX)
+    if mydomain:
+        # <org>.my.salesforce.com redirects into Lightning on its own.
+        return f"https://{mydomain}/"
+    other = first_with(".salesforce.com") or first_with(".force.com")
+    return f"https://{other}/" if other else None
 
 
 PROXY_BYPASS = "127.0.0.1,localhost,::1"

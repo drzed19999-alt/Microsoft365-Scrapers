@@ -73,6 +73,7 @@ from m365_lake.scrapers import lists as s_lists
 from m365_lake.scrapers import onedrive as s_onedrive
 from m365_lake.scrapers import onenote as s_onenote
 from m365_lake.scrapers import outlook as s_outlook
+from m365_lake.scrapers import salesforce as s_salesforce
 from m365_lake.scrapers import sharepoint as s_sharepoint
 from m365_lake.scrapers import teams_channels as s_teams_channels
 from m365_lake.scrapers import teams_chat as s_teams_chat
@@ -94,6 +95,8 @@ SCRAPERS = {
     "onenote": s_onenote.scrape,
     "sharepoint": s_sharepoint.scrape,
     "teams-channels": s_teams_channels.scrape,
+    # Salesforce — SSO'd from the M365 account; first pass dumps DOM for pinning.
+    "salesforce": s_salesforce.scrape,
     # work-only, not yet pinned (auto-skipped for personal accounts)
     "forms": _stub("forms", "forms"),
     "bookings": _stub("bookings", "bookings"),

@@ -29,6 +29,7 @@ const ICONS = {
   notebook: I(`<path d="M5 3h12l4 4v14a1 1 0 0 1-1 1H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z"/><path d="M17 3v4h4"/><path d="M8 8v8l4-5v5"/>`),
   sharepoint: I(`<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="M8.6 13.5l6.8 4M15.4 6.5l-6.8 4"/>`),
   teams_channels: I(`<path d="M4 9h16M4 15h16M10 3 8 21M16 3l-2 18"/>`),
+  salesforce: I(`<path d="M9.5 17a4 4 0 0 1-.6-7.95 5 5 0 0 1 9.3-1.2A3.5 3.5 0 0 1 18 17Z"/><path d="M7 20h10"/>`),
   forms: I(`<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M9 13h6M9 17h3"/>`),
   bookings: I(`<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/><path d="m9 16 2 2 4-4"/>`),
   planner: I(`<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 7h4v10H7zM13 7h4v6h-4z"/>`),
@@ -77,9 +78,10 @@ const SOURCE_META = {
   todo:{l:"To Do",i:"todo"}, copilot:{l:"Copilot",i:"copilot"},
   onenote:{l:"OneNote",i:"onenote"},
   sharepoint:{l:"SharePoint",i:"sharepoint"}, teams_channels:{l:"Teams channels",i:"teams_channels"},
+  salesforce:{l:"Salesforce",i:"salesforce"},
   forms:{l:"Forms",i:"forms"}, bookings:{l:"Bookings",i:"bookings"}, planner:{l:"Planner",i:"planner"},
 };
-const ORDER = ["outlook","onedrive","teams_chat","contacts","calendar","lists","todo","copilot","onenote","sharepoint","teams_channels","forms","bookings","planner"];
+const ORDER = ["outlook","onedrive","teams_chat","contacts","calendar","lists","todo","copilot","onenote","sharepoint","teams_channels","salesforce","forms","bookings","planner"];
 
 const $ = (s) => document.querySelector(s);
 const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
