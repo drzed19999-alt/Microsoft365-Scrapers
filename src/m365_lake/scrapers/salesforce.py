@@ -324,6 +324,28 @@ async def _collect_rows(page, budget: int | None) -> list[dict]:
     return rows[:budget] if budget is not None else rows
 
 
+async def _open_picker(page) -> bool:
+    """Ensure the list-view picker is open WITH its options rendered.
+
+    Waits for an option to exist rather than sleeping a fixed time: enumerating
+    the views closes the menu, and the very next re-open used to be read before
+    it had re-rendered, so the first view of every object was silently skipped.
+    """
+    opts = page.get_by_role("option")
+    try:
+        if await opts.count() > 0:
+            return True  # already open
+        btn = page.get_by_role("button", name=_VIEW_PICKER_NAME)
+        if await btn.count() == 0:
+            return False
+        await btn.first.click(timeout=5000)
+        await opts.first.wait_for(timeout=6000)
+        return await opts.count() > 0
+    except Exception as e:
+        log.debug("list-view picker open failed: %s", e)
+        return False
+
+
 async def _list_views(page) -> list[str]:
     """Open the list-view picker and return every view's label, then close it.
 
@@ -332,14 +354,12 @@ async def _list_views(page) -> list[str]:
     views — the fullest record set reachable without creating anything in the org.
     """
     try:
-        btn = page.get_by_role("button", name=_VIEW_PICKER_NAME)
-        if await btn.count() == 0:
+        if not await _open_picker(page):
             return []
-        await btn.first.click(timeout=5000)
-        await page.wait_for_timeout(1200)
         texts = [t.strip() for t in await page.get_by_role("option").all_inner_texts() if t.strip()]
         with contextlib.suppress(Exception):
             await page.keyboard.press("Escape")
+            await page.wait_for_timeout(400)
         return texts
     except Exception as e:
         log.debug("list-view enumerate failed: %s", e)
@@ -349,27 +369,36 @@ async def _list_views(page) -> list[str]:
 
 
 async def _switch_to_view(page, label: str) -> bool:
-    """Open the picker and click the option whose label equals `label`."""
-    try:
-        btn = page.get_by_role("button", name=_VIEW_PICKER_NAME)
-        if await btn.count() == 0:
-            return False
-        await btn.first.click(timeout=5000)
-        await page.wait_for_timeout(1000)
-        texts = [t.strip() for t in await page.get_by_role("option").all_inner_texts()]
-        idx = next((i for i, t in enumerate(texts) if t == label), -1)
-        if idx < 0:
+    """Open the picker and click the option whose label equals `label`.
+
+    Retries once: the menu can still be animating shut from the previous read,
+    in which case the re-open lands on a stale (empty) option list.
+    """
+    for attempt in (1, 2):
+        try:
+            if not await _open_picker(page):
+                if attempt == 1:
+                    await page.wait_for_timeout(1200)
+                    continue
+                return False
+            texts = [t.strip() for t in await page.get_by_role("option").all_inner_texts()]
+            idx = next((i for i, t in enumerate(texts) if t == label), -1)
+            if idx < 0:
+                with contextlib.suppress(Exception):
+                    await page.keyboard.press("Escape")
+                    await page.wait_for_timeout(600)
+                if attempt == 1:
+                    continue
+                return False
+            await page.get_by_role("option").nth(idx).click(timeout=5000)
+            await page.wait_for_timeout(800)
+            return True
+        except Exception as e:
+            log.debug("list-view switch to %r failed (attempt %d): %s", label, attempt, e)
             with contextlib.suppress(Exception):
                 await page.keyboard.press("Escape")
-            return False
-        await page.get_by_role("option").nth(idx).click(timeout=5000)
-        await page.wait_for_timeout(800)
-        return True
-    except Exception as e:
-        log.debug("list-view switch to %r failed: %s", label, e)
-        with contextlib.suppress(Exception):
-            await page.keyboard.press("Escape")
-        return False
+                await page.wait_for_timeout(600)
+    return False
 
 
 async def _ingest_rows(ctx, obj, origin, view, rows, seen, report) -> int:
