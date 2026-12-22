@@ -865,11 +865,17 @@ async def _scrape_record(page, ctx, origin: str, file_host: str, rec, report) ->
             report.errors.append(f"salesforce_file {rid}/{doc_id}: not downloaded")
 
     fields: dict[str, str] = {}
+    sections = []
     for sec in data.get("sections", []):
+        pairs = []
         for lab, val in sec.get("fields", []):
             cleaned = _clean_value(lab, val)
-            if cleaned:
-                fields[lab] = cleaned
+            if not cleaned:
+                continue
+            fields[lab] = cleaned
+            pairs.append([lab, cleaned])
+        if pairs:
+            sections.append({"title": sec.get("title") or "Details", "fields": pairs})
 
     # Each related row links both the related record AND this one (an order
     # links its contact, a contact links its account), so the parent's own link
@@ -907,6 +913,7 @@ async def _scrape_record(page, ctx, origin: str, file_host: str, rec, report) ->
             "deep": True,
             "deep_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "fields": fields,
+            "sections": sections,
             "related": related,
             "files": [{"document_id": d, "title": t} for d, t in docs.items()],
         },

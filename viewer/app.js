@@ -9,6 +9,7 @@ const state = {
 const I = (p) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${p}</svg>`;
 const ICONS = {
   search: I(`<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>`),
+  "chevron-left": I(`<path d="m15 18-6-6 6-6"/>`),
   refresh: I(`<path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/><path d="M3 21v-5h5"/>`),
   folder: I(`<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>`),
   paperclip: I(`<path d="M21 11.5 12 20a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a1.8 1.8 0 0 1-2.5-2.5l8-8"/>`),
@@ -206,6 +207,7 @@ async function loadItems(append=false){
   if (state.sort==="old") state.items.sort((a,b)=>(a.received_at||"").localeCompare(b.received_at||""));
   else if (state.sort==="az") state.items.sort((a,b)=>(a.subject||"").localeCompare(b.subject||""));
 
+  syncSfMode(false);
   box.innerHTML = "";
   const head = el("div","list-head");
   const scope = state.searchAll && state.query ? "all sources" : srcLabel(state.source);
@@ -216,7 +218,8 @@ async function loadItems(append=false){
 
   if (!state.items.length){ box.appendChild(el("div","empty","No items.")); return; }
 
-  for (const it of state.items) box.appendChild(renderItemRow(it));
+  if (isSf()) box.appendChild(renderSfTable(state.items));
+  else for (const it of state.items) box.appendChild(renderItemRow(it));
 
   if (state.hasMore && !state.searchAll){
     const more = el("div","load-more",`Load more…`);
@@ -261,6 +264,7 @@ async function loadItem(source, itemId){
   catch(e){ box.innerHTML = `<div class="empty">Error: ${esc(e.message)}</div>`; return; }
   box.innerHTML = "";
   box.appendChild(renderItem(item, source));
+  syncSfMode(true);
   setIcons(box);
   // re-mark the row active
   document.querySelectorAll("#items .item").forEach(n=>n.classList.remove("active"));
@@ -270,6 +274,7 @@ async function loadItem(source, itemId){
 }
 
 function renderItem(item, source){
+  if (source === "salesforce") return renderSfRecord(item, source);
   const meta = item.raw_meta || {};
   const wrap = el("div","pane-pad");
   const title = item.subject || "(no subject)";
@@ -393,3 +398,202 @@ document.addEventListener("keydown",(e)=>{
 setIcons();
 loadAccounts(true).catch(err => { $("#items").innerHTML = `<div class="empty">Could not load: ${esc(err.message)}</div>`; });
 setInterval(()=>loadAccounts().catch(()=>{}), 20000);
+
+
+/* ---------- Salesforce: match Lightning's layout (colours unchanged) ----------
+   A Salesforce list is a dense data table with a row counter and one column per
+   field, and a record is a two-column page: details on the left, related lists
+   down the right. The generic mail-style row and single body column hide that
+   shape, which makes checking a scrape against the org needlessly hard. */
+
+function isSf(){ return state.source === "salesforce" && !(state.searchAll && state.query); }
+
+function syncSfMode(open){
+  const m = document.querySelector("main");
+  m.classList.toggle("sf", isSf());
+  m.classList.toggle("sf-open", isSf() && !!open);
+}
+
+const SF_MAX_COLS = 12;
+
+function sfColumns(items){
+  const seen = [];
+  for (const it of items){
+    const cols = (it.raw_meta && it.raw_meta.columns) || {};
+    for (const k of Object.keys(cols)) if (!seen.includes(k)) seen.push(k);
+    if (seen.length >= SF_MAX_COLS) break;
+  }
+  return seen.slice(0, SF_MAX_COLS);
+}
+
+function renderSfTable(items){
+  const cols = sfColumns(items);
+  const wrap = el("div","sf-grid");
+  const t = el("table","sf-table");
+
+  const thead = el("thead");
+  const hr = el("tr");
+  hr.appendChild(el("th","sf-num",""));
+  hr.appendChild(el("th",null,`<span>${esc(cols.length ? "Name" : "Record")}</span>`));
+  for (const c of cols.slice(1)) hr.appendChild(el("th",null,`<span>${esc(c)}</span>`));
+  thead.appendChild(hr); t.appendChild(thead);
+
+  const tb = el("tbody");
+  items.forEach((it, i) => {
+    const cells = (it.raw_meta && it.raw_meta.columns) || {};
+    const tr = el("tr", state.itemId===it.item_id ? "active" : "");
+    tr.appendChild(el("td","sf-num", String(i+1)));
+    const name = it.subject || cells[cols[0]] || "(no name)";
+    tr.appendChild(el("td","sf-link",
+      `<a href="#">${esc(name)}</a>${it.has_attachments?`<span class="sf-clip" data-icon="paperclip"></span>`:""}`));
+    for (const c of cols.slice(1)){
+      const td = el("td", null, esc(cells[c] ?? ""));
+      td.title = cells[c] ?? "";
+      tr.appendChild(td);
+    }
+    tr.onclick = (e) => {
+      e.preventDefault();
+      state.itemId = it.item_id;
+      document.querySelectorAll(".sf-table tr.active").forEach(n=>n.classList.remove("active"));
+      tr.classList.add("active");
+      loadItem(it.source || state.source, it.item_id);
+    };
+    tb.appendChild(tr);
+  });
+  t.appendChild(tb);
+  wrap.appendChild(t);
+  setIcons(wrap);
+  return wrap;
+}
+
+/* A record page: object + name on top, fields by section on the left, related
+   lists on the right - the arrangement Salesforce itself uses. */
+function renderSfRecord(item, source){
+  const meta = item.raw_meta || {};
+  const wrap = el("div","sf-rec");
+
+  const back = el("button","sf-back",`<span data-icon="chevron-left"></span>Back to list`);
+  back.onclick = () => {
+    state.itemId = null;
+    syncSfMode(false);
+    document.querySelectorAll(".sf-table tr.active").forEach(n=>n.classList.remove("active"));
+  };
+  wrap.appendChild(back);
+
+  const head = el("div","sf-head");
+  head.innerHTML =
+    `<div class="sf-obj">${esc(meta.object || item.item_type || "Record")}</div>
+     <h1>${esc(item.subject || "(no name)")}</h1>`;
+  const key = [];
+  for (const k of ["Territory","Region","Phone","Email","Specialty","Status","Type"]){
+    const v = (meta.fields || {})[k];
+    if (v) key.push(`<span><i>${esc(k)}</i>${esc(v)}</span>`);
+  }
+  if (key.length) head.appendChild(el("div","sf-keyfields", key.join("")));
+  if (meta.record_url){
+    const a = el("a","sf-open-link"); a.href = meta.record_url; a.target="_blank"; a.rel="noopener";
+    a.innerHTML = `<span data-icon="external"></span>Open in Salesforce`;
+    head.appendChild(a);
+  }
+  wrap.appendChild(head);
+
+  const cols = el("div","sf-cols");
+  const left = el("div","sf-detail");
+  const right = el("div","sf-related");
+
+  const sections = meta.sections || sfSectionsFromBody(item.body_text, meta);
+  if (sections.length){
+    for (const sec of sections){
+      const box = el("div","sf-section");
+      box.appendChild(el("h2", null, esc(sec.title || "Details")));
+      const grid = el("div","sf-fields");
+      for (const [lab, val] of sec.fields){
+        const f = el("div","sf-field");
+        f.innerHTML = `<div class="sf-lab">${esc(lab)}</div><div class="sf-val">${esc(val)}</div>`;
+        grid.appendChild(f);
+      }
+      box.appendChild(grid);
+      left.appendChild(box);
+    }
+  } else {
+    left.appendChild(el("div","sf-nodetail",
+      "No record detail stored yet — this record came from the list view only. "
+      + "Run the scrape with <code>--deep</code> to open its page."));
+    if (item.body_text) left.appendChild(el("div","body", esc(item.body_text)));
+  }
+
+  const atts = item.attachments || [];
+  if (atts.length){
+    const box = el("div","sf-section");
+    box.appendChild(el("h2", null, `Files (${atts.length})`));
+    const ab = el("div","attachments");
+    for (const a of atts){
+      const href = a.blob_sha256
+        ? `/blob/${a.blob_sha256}?filename=${encodeURIComponent(a.filename)}&content_type=${encodeURIComponent(a.content_type||"")}`
+        : a.source_url;
+      const sz = a.byte_size ? `<span class="sz">${humanBytes(a.byte_size)}</span>` : "";
+      const chip = href ? el("a","chip") : el("span","chip");
+      if (href){ chip.href = href; chip.target="_blank"; chip.rel="noopener"; }
+      chip.innerHTML = `${fileTag(a.filename)}${esc(a.filename)}${sz}`;
+      ab.appendChild(chip);
+    }
+    box.appendChild(ab);
+    left.appendChild(box);
+  }
+
+  for (const rel of (meta.related || [])){
+    const card = el("div","sf-relcard");
+    const mark = rel.truncated ? "+" : "";
+    card.appendChild(el("h3", null,
+      `${esc(rel.name)} <span class="sf-count">(${esc(String(rel.count ?? 0))}${mark})</span>`));
+    const rows = rel.rows || [];
+    if (rows.length){
+      const ul = el("ul");
+      for (const r of rows){
+        const li = el("li");
+        li.innerHTML = r.url
+          ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.name)}</a>`
+          : esc(r.name);
+        ul.appendChild(li);
+      }
+      card.appendChild(ul);
+    } else {
+      card.appendChild(el("div","sf-empty","No records"));
+    }
+    if (rel.truncated && rel.view_all){
+      const a = el("a","sf-viewall"); a.href = rel.view_all; a.target="_blank"; a.rel="noopener";
+      a.textContent = "View All in Salesforce";
+      card.appendChild(a);
+    }
+    right.appendChild(card);
+  }
+
+  cols.appendChild(left);
+  if (right.childNodes.length) cols.appendChild(right);
+  wrap.appendChild(cols);
+  setIcons(wrap);
+  return wrap;
+}
+
+/* Records scraped before sections were stored still carry them in body_text,
+   which this module wrote - so read them back rather than forcing a re-scrape. */
+function sfSectionsFromBody(body, meta){
+  if (!body) return [];
+  const relNames = new Set((meta.related || []).map(r => r.name));
+  const out = [];
+  let cur = null;
+  for (const raw of String(body).split("\n")){
+    const line = raw.trim();
+    const h = /^##\s+(.*)$/.exec(line);
+    if (h){
+      const title = h[1].replace(/\s*\(\d+\+?\)\s*$/, "").trim();
+      cur = relNames.has(title) ? null : { title, fields: [] };
+      if (cur) out.push(cur);
+      continue;
+    }
+    if (!cur || !line || line.startsWith("- ")) continue;
+    const i = line.indexOf(": ");
+    if (i > 0) cur.fields.push([line.slice(0, i), line.slice(i + 2)]);
+  }
+  return out.filter(s => s.fields.length);
+}

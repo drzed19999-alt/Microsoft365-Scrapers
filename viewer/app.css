@@ -191,3 +191,87 @@ main{display:grid;grid-template-columns:240px 400px 1fr;height:calc(100vh - var(
 .empty-hero svg{width:46px;height:46px;opacity:.3}
 
 @media(max-width:1100px){main{grid-template-columns:200px 320px 1fr}}
+
+/* ---------- Salesforce: Lightning's LAYOUT, OUTLAWS' colours ----------
+   Salesforce shows a list as a dense table with a row counter and one column
+   per field, and a record as details-left / related-right. Matching that shape
+   makes a scrape checkable against the org at a glance. Every colour below is
+   an existing variable - nothing borrows Salesforce's own palette. */
+
+main.sf{grid-template-columns:240px 1fr 0}
+main.sf .reading{display:none}
+main.sf.sf-open{grid-template-columns:240px 0 1fr}
+main.sf.sf-open .items{display:none}
+main.sf.sf-open .reading{display:block;background:var(--bg)}
+
+.sf-grid{overflow:auto;max-width:100%}
+table.sf-table{border-collapse:separate;border-spacing:0;width:max-content;min-width:100%;font-size:.82rem}
+.sf-table thead th{position:sticky;top:0;z-index:2;background:var(--panel);color:var(--muted);
+  font-weight:600;text-align:left;white-space:nowrap;padding:.5rem .7rem;
+  border-bottom:1px solid var(--border);border-right:1px solid var(--border-soft)}
+.sf-table thead th:last-child{border-right:0}
+.sf-table tbody td{padding:.38rem .7rem;border-bottom:1px solid var(--border-soft);
+  border-right:1px solid var(--border-soft);white-space:nowrap;max-width:320px;
+  overflow:hidden;text-overflow:ellipsis;color:var(--text)}
+.sf-table tbody td:last-child{border-right:0}
+.sf-table tbody tr{cursor:pointer}
+.sf-table tbody tr:hover td{background:var(--panel)}
+.sf-table tbody tr.active td{background:var(--gold-dim);box-shadow:inset 0 1px 0 rgba(242,183,5,.35),
+  inset 0 -1px 0 rgba(242,183,5,.35)}
+.sf-table .sf-num{width:3.2rem;color:var(--muted-2);text-align:right;font-variant-numeric:tabular-nums;
+  background:var(--panel);position:sticky;left:0;z-index:1}
+.sf-table thead .sf-num{z-index:3}
+.sf-table .sf-link a{color:var(--gold-bright);text-decoration:none;font-weight:500}
+.sf-table .sf-link a:hover{text-decoration:underline}
+.sf-table .sf-clip{color:var(--muted-2);margin-left:.35rem;display:inline-flex;vertical-align:-2px}
+.sf-table .sf-clip svg{width:12px;height:12px}
+
+/* record page */
+.sf-rec{padding:1rem 1.3rem 2.5rem;max-width:1500px}
+.sf-back{background:var(--panel);border:1px solid var(--border);color:var(--muted);
+  border-radius:var(--radius-sm);padding:.35rem .7rem;cursor:pointer;display:inline-flex;
+  align-items:center;gap:.35rem;font-size:.8rem;margin-bottom:.9rem}
+.sf-back:hover{color:var(--gold);border-color:var(--gold)}
+.sf-back svg{width:14px;height:14px}
+.sf-head{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);
+  padding:.9rem 1.1rem;margin-bottom:1rem;position:relative}
+.sf-head .sf-obj{color:var(--muted-2);font-size:.7rem;letter-spacing:.12em;text-transform:uppercase}
+.sf-head h1{margin:.15rem 0 0;font-size:1.35rem;line-height:1.25}
+.sf-keyfields{display:flex;flex-wrap:wrap;gap:.3rem 1.6rem;margin-top:.7rem}
+.sf-keyfields span{font-size:.82rem;color:var(--text);display:flex;flex-direction:column}
+.sf-keyfields i{color:var(--muted-2);font-size:.68rem;font-style:normal;letter-spacing:.06em;
+  text-transform:uppercase;margin-bottom:1px}
+.sf-open-link{position:absolute;top:.9rem;right:1.1rem;display:inline-flex;align-items:center;gap:.35rem;
+  font-size:.78rem;color:var(--muted);text-decoration:none;border:1px solid var(--border);
+  border-radius:var(--radius-sm);padding:.3rem .6rem}
+.sf-open-link:hover{color:var(--gold);border-color:var(--gold)}
+.sf-open-link svg{width:13px;height:13px}
+
+.sf-cols{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:1rem;align-items:start}
+@media(max-width:1250px){.sf-cols{grid-template-columns:minmax(0,1fr)}}
+.sf-section{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);
+  padding:.85rem 1.1rem 1rem;margin-bottom:1rem}
+.sf-section h2{margin:0 0 .7rem;font-size:.82rem;color:var(--gold);letter-spacing:.08em;
+  text-transform:uppercase;font-weight:700;border-bottom:1px solid var(--border-soft);padding-bottom:.45rem}
+.sf-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.65rem 2rem}
+@media(max-width:860px){.sf-fields{grid-template-columns:minmax(0,1fr)}}
+.sf-field{min-width:0;border-bottom:1px dotted var(--border-soft);padding-bottom:.45rem}
+.sf-lab{color:var(--muted-2);font-size:.7rem;letter-spacing:.05em;margin-bottom:2px}
+.sf-val{font-size:.86rem;color:var(--text);word-break:break-word}
+.sf-nodetail{color:var(--muted);font-size:.85rem;background:var(--panel);border:1px dashed var(--border);
+  border-radius:var(--radius-sm);padding:.8rem 1rem;margin-bottom:1rem}
+.sf-nodetail code{color:var(--gold);font-family:var(--mono);font-size:.8rem}
+
+.sf-relcard{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);
+  padding:.7rem .9rem .8rem;margin-bottom:.8rem}
+.sf-relcard h3{margin:0 0 .5rem;font-size:.8rem;font-weight:700;color:var(--text);
+  border-bottom:1px solid var(--border-soft);padding-bottom:.4rem}
+.sf-relcard .sf-count{color:var(--muted-2);font-weight:600}
+.sf-relcard ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:.3rem}
+.sf-relcard li{font-size:.82rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sf-relcard li a{color:var(--gold-bright);text-decoration:none}
+.sf-relcard li a:hover{text-decoration:underline}
+.sf-relcard .sf-empty{color:var(--muted-2);font-size:.78rem;font-style:italic}
+.sf-viewall{display:inline-block;margin-top:.5rem;font-size:.75rem;color:var(--muted);text-decoration:none;
+  border-bottom:1px dotted var(--muted-2)}
+.sf-viewall:hover{color:var(--gold);border-bottom-color:var(--gold)}
