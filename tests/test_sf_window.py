@@ -146,6 +146,12 @@ class ScrapeGuardTests(_Home):
         async def fake_run(account_id, display, sources, max_items, full, **kw):
             seen["sources"] = list(sources)
             seen["during"] = cli._read_run("acme")
+            done = []
+            for src in sources:
+                kw["on_source"](src, done)
+                if src == "onedrive":
+                    seen["ms_during"] = cli._read_run("acme", "microsoft")
+                done.append(ScrapeReport(source=src))
             if boom:
                 raise boom
             return reports or []
@@ -178,6 +184,29 @@ class ScrapeGuardTests(_Home):
         self.assertEqual(done["status"], "finished")
         self.assertEqual(done["result"], {"new": 3, "updated": 0, "files": 2, "errors": 0})
 
+    def test_microsoft_is_every_app_but_salesforce(self) -> None:
+        rep = ScrapeReport(source="outlook")
+        rep.items_new, rep.attachments = 40, 5
+        _rc, seen = self._scrape("microsoft", reports=[rep])
+        self.assertIn("outlook", seen["sources"])
+        self.assertNotIn("salesforce", seen["sources"])
+        self.assertIsNone(cli._read_run("acme", "salesforce"))
+        mid = seen["ms_during"]
+        self.assertEqual((mid["status"], mid["label"], mid["now"]), ("running", "Microsoft apps", "onedrive"))
+        self.assertEqual(mid["done"], seen["sources"][:seen["sources"].index("onedrive")])
+        done = cli._read_run("acme", "microsoft")
+        self.assertEqual(done["status"], "finished")
+        self.assertEqual((done["result"]["new"], done["result"]["files"]), (40, 5))
+
+    def test_no_second_microsoft_run(self) -> None:
+        cli._write_run("acme", {"status": "running", "pid": self._other_python(), "window": True,
+                                "label": "Microsoft apps"}, "microsoft")
+        rc, seen = self._scrape("outlook")
+        self.assertEqual(rc, 3)
+        self.assertNotIn("sources", seen)
+        _rc, seen = self._scrape("all")
+        self.assertEqual(seen["sources"], ["salesforce"])
+
     def test_run_file_says_stopped_on_a_crash(self) -> None:
         with self.assertRaises(RuntimeError):
             self._scrape("salesforce", boom=RuntimeError("x"))
@@ -205,7 +234,8 @@ class MenuTests(_Home):
         inputs = iter(answers)
         out = io.StringIO()
         popen = MagicMock(return_value=MagicMock(pid=4242))
-        with patch("builtins.input", side_effect=lambda _p="": next(inputs)), \
+        self.prompts = []
+        with patch("builtins.input", side_effect=lambda p="": self.prompts.append(p) or next(inputs)), \
              patch.object(cli, "_ensure_server_running", lambda: None), \
              patch.object(cli.subprocess, "Popen", popen), \
              patch.object(cli.urllib.request, "urlopen") as urlopen, \
@@ -221,13 +251,49 @@ class MenuTests(_Home):
         self.assertEqual(cmd[3:], ["scrape", "acme", "--source", "salesforce", "--deep", "--window"])
         self.assertEqual(popen.call_args.kwargs["creationflags"], subprocess.CREATE_NEW_CONSOLE)
         self.assertEqual(cli._read_run("acme")["pid"], 4242)
-        self.assertIn("Salesforce in its own window", text)
+        self.assertIn("s  Salesforce", text)
+        self.assertIn("Salesforce started in its own window", text)
         self.assertIn("This menu stays free", text)
 
     @unittest.skipUnless(os.name == "nt", "a console window of its own is Windows-only")
     def test_quick_test_is_ten_records(self) -> None:
         popen, _u, _t = self._menu(["s", "", "b", "", "0"])
         self.assertEqual(popen.call_args.args[0][-2:], ["--max-items", "10"])
+
+    @unittest.skipUnless(os.name == "nt", "a console window of its own is Windows-only")
+    def test_3_and_5_open_microsoft_windows(self) -> None:
+        popen, _u, text = self._menu(["4", "", "", "0"])
+        self.assertEqual(popen.call_args.args[0][3:],
+                         ["scrape", "acme", "--source", "microsoft", "--window"])
+        run = cli._read_run("acme", "microsoft")
+        self.assertEqual((run["status"], run["label"], run["pid"]), ("starting", "Microsoft apps", 4242))
+        self.assertIn("Microsoft apps started in its own window", text)
+
+        cli._run_file("acme", "microsoft").unlink()
+        popen, _u, _t = self._menu(["5", "", "onedrive", "", "", "0"])
+        self.assertEqual(popen.call_args.args[0][3:],
+                         ["scrape", "acme", "--source", "onedrive", "--window"])
+        self.assertEqual(cli._read_run("acme", "microsoft")["label"], "OneDrive")
+
+    def test_menu_shows_both_windows(self) -> None:
+        cli._write_run("acme", {"status": "running", "pid": self._other_python(), "window": True,
+                                "started": cli._now(), "label": "Microsoft apps",
+                                "sources": ["outlook", "onedrive", "teams-chat"],
+                                "now": "onedrive", "done": ["outlook"]}, "microsoft")
+        cli._write_run("acme", {"status": "running", "pid": self._other_python(), "window": True,
+                                "started": cli._now(), "label": "Salesforce"})
+        _p, _u, text = self._menu(["0"])
+        self.assertIn("● Microsoft apps running in its own window", text)
+        self.assertIn("on OneDrive (2 of 3)", text)
+        self.assertIn("● Salesforce running in its own window", text)
+        self.assertIn("updates by itself while a window runs", self.prompts[0])
+
+    def test_delete_waits_for_a_microsoft_window(self) -> None:
+        cli._write_run("acme", {"status": "running", "pid": self._other_python(), "window": True,
+                                "label": "Microsoft apps"}, "microsoft")
+        _p, urlopen, text = self._menu(["9", "", "", "0"])
+        urlopen.assert_not_called()
+        self.assertIn("Microsoft apps running in a window of its own", text)
 
     def test_menu_shows_the_window_state(self) -> None:
         cli._write_run("acme", {"status": "running", "pid": self._other_python(), "window": True,
@@ -254,6 +320,23 @@ class MenuTests(_Home):
         urlopen.assert_not_called()
         self.assertIn("already running in its own window", text)
         self.assertIn("Nothing deleted", text)
+
+    @unittest.skipUnless(os.name == "nt", "the console key reader is Windows-only")
+    def test_prompt_redraws_when_a_window_moves_on(self) -> None:
+        import msvcrt
+        states = iter(["on Outlook", "on Outlook", "on OneDrive"])
+        with patch.object(cli, "_live_console", lambda: True), patch.object(cli, "_REFRESH_S", 0.01), \
+             patch.object(msvcrt, "kbhit", lambda: False), contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(cli._read_choice("> ", lambda: next(states)))
+
+    @unittest.skipUnless(os.name == "nt", "the console key reader is Windows-only")
+    def test_prompt_takes_typed_keys(self) -> None:
+        import msvcrt
+        keys = iter(["x", "\x08", "3", "\r"])
+        with patch.object(cli, "_live_console", lambda: True), \
+             patch.object(msvcrt, "kbhit", lambda: True), \
+             patch.object(msvcrt, "getwch", lambda: next(keys)), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli._read_choice("> ", lambda: "same"), "3")
 
     def test_enter_alone_redraws(self) -> None:
         _p, _u, text = self._menu(["", "0"])

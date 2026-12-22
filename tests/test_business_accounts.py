@@ -261,25 +261,26 @@ class BusinessAccountTests(unittest.TestCase):
         self.assertEqual(rc2, 0)
         self.assertFalse(Path(self._tmp.name).exists())
 
-    def test_interactive_menu_scrape_and_exit(self) -> None:
+    def test_interactive_menu_full_pull_opens_its_window(self) -> None:
+        from unittest.mock import MagicMock
+
         save_profile("acme", account_type="work")
         st = Path(self._tmp.name) / "profiles" / "acme" / "storage_state.json"
         st.write_text("{}")
 
-        ran: list[tuple[str, bool]] = []
-
-        async def fake_run(account_id, display, sources, max_items, full, headless, **kwargs):
-            ran.append((account_id, full))
-            return []
-
-        # option 3 (full scrape) -> default [acme] -> Enter (back to menu) -> 0 (exit)
+        popen = MagicMock(return_value=MagicMock(pid=77))
+        # option 3 (Microsoft apps, everything) -> default [acme] -> Enter -> 0 (exit)
         inputs = iter(["3", "", "", "0"])
         with patch("builtins.input", side_effect=lambda _p="": next(inputs)), patch.object(
             cli, "_ensure_server_running", lambda: None
-        ), patch.object(cli, "_run_sources", fake_run):
+        ), patch.object(cli.subprocess, "Popen", popen):
             rc = cli.main([])  # no subcommand -> defaults to menu
         self.assertEqual(rc, 0)
-        self.assertEqual(ran, [("acme", True)])
+        if os.name == "nt":
+            self.assertEqual(popen.call_args.args[0][3:],
+                             ["scrape", "acme", "--source", "microsoft", "--full", "--window"])
+        else:
+            popen.assert_not_called()
 
     def _menu_delete(self, answers: list[str]):
         """Drive the menu's option 9 with typed answers; return (reset calls, output)."""

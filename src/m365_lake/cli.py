@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import builtins
+import contextlib
 import json
 import logging
 import os
@@ -186,6 +188,7 @@ async def _run_sources(
     attach: bool = False,
     edge_profile: str = "Default",
     edge_user_data_dir: str | None = None,
+    on_source=None,
 ) -> list[ScrapeReport]:
     reports: list[ScrapeReport] = []
     session = (
@@ -209,6 +212,8 @@ async def _run_sources(
                 deep_follow=deep_follow,
             )
             for src in sources:
+                if on_source is not None:
+                    on_source(src, reports)
                 fn = SCRAPERS.get(src)
                 if fn is None:
                     reports.append(ScrapeReport(source=src, errors=[f"unknown source: {src}"]))
@@ -226,26 +231,49 @@ async def _run_sources(
     return reports
 
 
-# --- Salesforce in its own window -------------------------------------------
-# A Salesforce --deep run takes days; the Microsoft sources take hours and talk
-# to other servers. The menu starts Salesforce in a console window of its own
-# and stays free for the rest. A small run file says which process has
-# Salesforce, so the menu can show how it is doing and no second Salesforce
-# run starts beside it.
+# --- Jobs in windows of their own ---------------------------------------------
+# Two jobs, each in a console window of its own, with the menu as the panel
+# that starts them and shows how they are doing:
+#   microsoft  - the Microsoft apps (Outlook, OneDrive, Teams, ...): hours
+#   salesforce - Salesforce, record by record with --deep: days
+# They talk to different servers, so running them side by side costs neither
+# any speed. A small run file per job says which process has it, so the menu
+# can show it and no job ever runs twice at once for the same company.
 
-def _run_file(account_id: str, source: str = "salesforce"):
-    return paths().logs / f"run-{account_id}-{source}.json"
+JOBS = {"microsoft": "Microsoft apps", "salesforce": "Salesforce"}
+
+_SOURCE_LABELS = {"outlook": "Outlook", "onedrive": "OneDrive", "teams-chat": "Teams chat",
+                  "teams-channels": "Teams channels", "todo": "To Do", "onenote": "OneNote",
+                  "sharepoint": "SharePoint", "copilot": "Copilot", "salesforce": "Salesforce"}
 
 
-def _read_run(account_id: str, source: str = "salesforce") -> dict | None:
+def _job_of(source: str) -> str:
+    return "salesforce" if source == "salesforce" else "microsoft"
+
+
+def _source_label(source: str) -> str:
+    return _SOURCE_LABELS.get(source, source.replace("-", " ").capitalize())
+
+
+def _job_label(job: str, sources: list[str]) -> str:
+    if job == "microsoft" and len(sources) == 1:
+        return _source_label(sources[0])
+    return JOBS[job]
+
+
+def _run_file(account_id: str, job: str = "salesforce"):
+    return paths().logs / f"run-{account_id}-{job}.json"
+
+
+def _read_run(account_id: str, job: str = "salesforce") -> dict | None:
     try:
-        return json.loads(_run_file(account_id, source).read_text(encoding="utf-8"))
+        return json.loads(_run_file(account_id, job).read_text(encoding="utf-8"))
     except Exception:
         return None
 
 
-def _write_run(account_id: str, data: dict, source: str = "salesforce") -> None:
-    f = _run_file(account_id, source)
+def _write_run(account_id: str, data: dict, job: str = "salesforce") -> None:
+    f = _run_file(account_id, job)
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_text(json.dumps(data), encoding="utf-8")
 
@@ -301,17 +329,27 @@ def _pid_alive(pid) -> bool:
     return True
 
 
-def _live_run(account_id: str, source: str = "salesforce") -> dict | None:
-    """The run that has this source right now, if it is another process."""
-    run = _read_run(account_id, source)
+def _live_run(account_id: str, job: str = "salesforce") -> dict | None:
+    """The run that has this job right now, if it is another process."""
+    run = _read_run(account_id, job)
     if not run or run.get("status") not in ("starting", "running"):
         return None
     # The menu records the pid it started. Inside a venv that is Python's
     # launcher, whose child is the real scraper - so a run started from the
-    # menu must not mistake its own launcher for a second Salesforce run.
+    # menu must not mistake its own launcher for a second run.
     if run.get("pid") in (os.getpid(), os.getppid()):
         return None
     return run if _pid_alive(run.get("pid")) else None
+
+
+def _busy(account_id: str) -> list[str]:
+    """Labels of the jobs running in windows of their own for this company."""
+    out = []
+    for job in JOBS:
+        run = _live_run(account_id, job)
+        if run:
+            out.append(run.get("label") or JOBS[job])
+    return out
 
 
 def _sf_counts(account_id: str) -> tuple[int, int]:
@@ -334,36 +372,55 @@ def _sf_counts(account_id: str) -> tuple[int, int]:
         return (0, 0)
 
 
-def _sf_status(account_id: str) -> str | None:
-    """One line for the menu: how the Salesforce window is doing."""
-    run = _read_run(account_id)
+def _job_status(account_id: str, job: str) -> str | None:
+    """One line for the menu: how this job's window is doing, or how it ended."""
+    run = _read_run(account_id, job)
     if not run:
         return None
     P, FG, D = ui.paint, ui.FG, ui.DIM
-    opened, total = _sf_counts(account_id)
-    prog = f" · {opened:,} of {total:,} records opened" if total else ""
+    label = run.get("label") or JOBS[job]
+    again = "s carries on" if job == "salesforce" else "3 or 4 runs it again"
+    if job == "salesforce":
+        opened, total = _sf_counts(account_id)
+        prog = f" · {opened:,} of {total:,} records opened" if total else ""
+    else:
+        srcs = run.get("sources") or []
+        now, done = run.get("now"), run.get("done") or []
+        prog = ""
+        if now and run.get("status") in ("starting", "running"):
+            prog = f" · on {_source_label(now)} ({len(done) + 1} of {len(srcs)})" if len(srcs) > 1 \
+                else ""
+        elif now:
+            prog = f" · got to {_source_label(now)} ({len(done) + 1} of {len(srcs)})" \
+                if len(srcs) > 1 else ""
     status = run.get("status")
     if status in ("starting", "running"):
-        if _live_run(account_id):
+        if _live_run(account_id, job):
             where = "in its own window" if run.get("window") else "in another window"
-            return P(f"● Salesforce running {where}", FG["green"]) + P(
+            return P(f"● {label} running {where}", FG["green"]) + P(
                 f" · since {_hhmm(run.get('started'))}{prog}", D)
-        return P("○ Salesforce stopped before finishing", FG["yellow"]) + P(
-            f" (window closed?) · started {_hhmm(run.get('started'))}{prog} · s carries on", D)
+        return P(f"○ {label} stopped before finishing", FG["yellow"]) + P(
+            f" (window closed?) · started {_hhmm(run.get('started'))}{prog} · {again}", D)
     if status == "finished":
         res = run.get("result") or {}
-        return P("✓ Salesforce finished", FG["green"]) + P(
-            f" {_hhmm(run.get('ended'))} · new={res.get('new', 0)} files={res.get('files', 0)} "
-            f"errors={res.get('errors', 0)}{prog}", D)
+        bad = res.get("errors", 0)
+        return P(f"✓ {label} finished", FG["green"]) + P(
+            f" {_hhmm(run.get('ended'))} · new={res.get('new', 0):,} files={res.get('files', 0):,} "
+            f"errors={bad}{prog if job == 'salesforce' else ''}", D)
     if status == "stopped":
-        return P("○ Salesforce stopped", FG["yellow"]) + P(
-            f" {_hhmm(run.get('ended'))}{prog} · s carries on", D)
+        return P(f"○ {label} stopped", FG["yellow"]) + P(
+            f" {_hhmm(run.get('ended'))}{prog} · {again}", D)
     return None
 
 
-def _start_sf_window(account_id: str, argv: list[str]) -> None:
+def _start_window(account_id: str, job: str, label: str, argv: list[str]) -> None:
     """Start a scrape in a console window of its own and return at once."""
-    _ensure_server_running()        # one server for both windows; started here so they do not race
+    live = _live_run(account_id, job)
+    if live:
+        ui.info("menu", f"{live.get('label') or JOBS[job]} is already running in its own window "
+                        f"(since {_hhmm(live.get('started'))}) - nothing started")
+        return
+    _ensure_server_running()        # one server for every window; started here so they do not race
     cmd = [sys.executable, "-m", "m365_lake", *argv]
     if os.name != "nt":
         ui.warn("menu", "a window of its own is for Windows; run this in another terminal:")
@@ -371,10 +428,10 @@ def _start_sf_window(account_id: str, argv: list[str]) -> None:
         return
     proc = subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_CONSOLE)
     _write_run(account_id, {"status": "starting", "pid": proc.pid, "started": _now(),
-                            "window": True})
-    ui.ok("menu", f"Salesforce started in its own window (pid {proc.pid})")
-    print("  This menu stays free: run Outlook or anything else now.")
-    print("  How it is doing shows under the account at the top (Enter refreshes).")
+                            "window": True, "label": label}, job)
+    ui.ok("menu", f"{label} started in its own window (pid {proc.pid})")
+    print("  This menu stays free - start the other job, open the viewer, anything.")
+    print("  How each window is doing shows under the account at the top.")
 
 
 def _window_title(title: str) -> None:
@@ -386,24 +443,31 @@ def _window_title(title: str) -> None:
             pass
 
 
+def _window_label(args: argparse.Namespace) -> str:
+    if args.source in ("all", "microsoft"):
+        return JOBS["microsoft"] if args.source == "microsoft" else "Everything"
+    return _job_label(_job_of(args.source), [args.source])
+
+
 def cmd_scrape(args: argparse.Namespace) -> int:
     """Run a scrape; in a window of its own, keep that window open at the end."""
     if not getattr(args, "window", False):
         return _scrape(args)
-    _window_title(f"OUTLAWS - Salesforce - {_slug(args.company)}")
-    ui.info("window", "Salesforce runs here on its own; the menu window stays free.")
+    label = _window_label(args)
+    _window_title(f"OUTLAWS - {label} - {_slug(args.company)}")
+    ui.info("window", f"{label} runs here on its own; the menu window stays free.")
     ui.info("window", "Clicking inside this window pauses it - press Esc to carry on.")
     rc = 1
     try:
         rc = _scrape(args)
     except KeyboardInterrupt:
-        ui.warn("salesforce", "stopped with Ctrl+C - start it again from the menu to carry on")
+        ui.warn("window", "stopped with Ctrl+C - start it again from the menu to carry on")
         rc = 130
     except Exception:
         import traceback
         traceback.print_exc()
     try:
-        input(ui.paint("\n  Salesforce run ended - press Enter to close this window... ", ui.DIM))
+        input(ui.paint(f"\n  {label} run ended - press Enter to close this window... ", ui.DIM))
     except (EOFError, KeyboardInterrupt):
         pass
     return rc
@@ -426,7 +490,12 @@ def _scrape(args: argparse.Namespace) -> int:
         )
         return 2
 
-    sources = ALL_SOURCES if args.source == "all" else [args.source]
+    if args.source == "all":
+        sources = list(ALL_SOURCES)
+    elif args.source == "microsoft":                 # every app but Salesforce
+        sources = [s for s in ALL_SOURCES if s != "salesforce"]
+    else:
+        sources = [args.source]
     atype = account_type(account_id)
     proxy_override = getattr(args, "proxy", None)
     try:
@@ -443,24 +512,32 @@ def _scrape(args: argparse.Namespace) -> int:
         sources = [s for s in sources if s.replace("-", "_") not in WORK_ONLY_SOURCES]
         for s in skipped:
             ui.warn(s, "skipped: not available for personal Microsoft accounts")
-    elif args.source == "all":
+    elif args.source in ("all", "microsoft"):
         skipped = [s for s in sources if s.replace("-", "_") in UNPINNED_WORK_SOURCES]
         sources = [s for s in sources if s.replace("-", "_") not in UNPINNED_WORK_SOURCES]
         for s in skipped:
             ui.info(s, f"skipped on --source all (not yet pinned; run `--source {s}` to dump DOM)")
 
-    # Never two Salesforce runs at once: they would open the same records.
-    if "salesforce" in sources:
-        other = _live_run(account_id)
-        if other:
-            where = "its own window" if other.get("window") else "another window"
-            since = _hhmm(other.get("started"))
-            if args.source == "salesforce":
-                ui.err("salesforce", f"already running in {where} (since {since}); "
-                                     "not starting a second one")
-                return 3
-            sources = [s for s in sources if s != "salesforce"]
-            ui.info("salesforce", f"skipped: already running in {where} (since {since})")
+    # Never one job twice at once: two runs would scrape the same things.
+    jobs: dict[str, list[str]] = {}
+    for src in sources:
+        jobs.setdefault(_job_of(src), []).append(src)
+    for job in list(jobs):
+        other = _live_run(account_id, job)
+        if not other:
+            continue
+        label = other.get("label") or JOBS[job]
+        where = "its own window" if other.get("window") else "another window"
+        since = _hhmm(other.get("started"))
+        if args.source != "all":
+            ui.err(job, f"{label} already running in {where} (since {since}); "
+                        "not starting a second one")
+            return 3
+        ui.info(job, f"skipped: {label} already running in {where} (since {since})")
+        del jobs[job]
+    sources = [s for s in sources if _job_of(s) in jobs]
+    if not sources:
+        return 3
 
     _ensure_server_running()
     run_kwargs = {"headless": not args.show}
@@ -483,25 +560,40 @@ def _scrape(args: argparse.Namespace) -> int:
         if getattr(args, "edge_user_data_dir", None):
             run_kwargs["edge_user_data_dir"] = args.edge_user_data_dir
         ui.info("attach", "launching your signed-in Microsoft Edge profile (close Edge first)")
-    run = None
-    if "salesforce" in sources:
-        run = {"status": "running", "pid": os.getpid(), "started": _now(),
-               "window": bool(getattr(args, "window", False)),
-               "deep": bool(getattr(args, "deep", False)), "max_items": args.max_items}
-        _write_run(account_id, run)
+    window = bool(getattr(args, "window", False))
+    runs: dict[str, dict] = {}
+    for job, srcs in jobs.items():
+        runs[job] = {"status": "running", "pid": os.getpid(), "started": _now(),
+                     "window": window, "label": _job_label(job, srcs), "sources": srcs,
+                     "full": bool(args.full), "deep": bool(getattr(args, "deep", False)),
+                     "max_items": args.max_items}
+        _write_run(account_id, runs[job], job)
+
+    def on_source(src: str, done: list[ScrapeReport]) -> None:
+        """Tell the menu which app the Microsoft window is on."""
+        job = _job_of(src)
+        if job != "microsoft" or job not in runs:
+            return
+        runs[job] = {**runs[job], "now": src,
+                     "done": [r.source for r in done if _job_of(r.source) == job]}
+        with contextlib.suppress(Exception):
+            _write_run(account_id, runs[job], job)
+
+    run_kwargs["on_source"] = on_source
     try:
         reports = asyncio.run(
             _run_sources(account_id, display, sources, args.max_items, args.full, **run_kwargs)
         )
     except BaseException:
-        if run:
-            _write_run(account_id, {**run, "status": "stopped", "ended": _now()})
+        for job, run in runs.items():
+            _write_run(account_id, {**run, "status": "stopped", "ended": _now()}, job)
         raise
-    if run:
-        sf = next((r for r in reports if r.source == "salesforce"), None)
+    for job, run in runs.items():
+        mine = [r for r in reports if _job_of(r.source) == job]
         _write_run(account_id, {**run, "status": "finished", "ended": _now(), "result": {
-            "new": sf.items_new if sf else 0, "updated": sf.items_updated if sf else 0,
-            "files": sf.attachments if sf else 0, "errors": len(sf.errors) if sf else 0}})
+            "new": sum(r.items_new for r in mine), "updated": sum(r.items_updated for r in mine),
+            "files": sum(r.attachments for r in mine), "errors": sum(len(r.errors) for r in mine)}},
+            job)
 
     print()
     for r in reports:
@@ -818,9 +910,10 @@ def _render_menu(profiles: list[tuple[str, str, bool]], stats: dict) -> None:
             state = P("● logged in", FG["green"]) if logged else P("○ not logged in", FG["red"])
             meta = P(f"{count} items · {_ago(last)}", D)
             print(f"    {P(aid, FG['white'], B)}  {P(atype, FG['yellow'])}  {state}  {meta}")
-            sf_line = _sf_status(aid)
-            if sf_line:
-                print(f"      {sf_line}")
+            for job in JOBS:
+                line = _job_status(aid, job)
+                if line:
+                    print(f"      {line}")
     else:
         print(f"  {P('Accounts', D)}  {P('(none yet — pick 1 or 2 to sign in)', D)}")
     print(rule)
@@ -836,10 +929,10 @@ def _render_menu(profiles: list[tuple[str, str, bool]], stats: dict) -> None:
     opt("1", "Business / Work account")
     opt("2", "Personal account", "@outlook / @hotmail / @live")
     grp("SCRAPE")
-    opt("3", "Full pull", "all sources")
-    opt("4", "Quick update", "new items only")
-    opt("5", "Single source…")
-    opt("s", "Salesforce in its own window", "this menu stays free for the rest")
+    opt("3", "Microsoft apps, everything", "own window · Outlook, OneDrive, Teams, …")
+    opt("4", "Microsoft apps, new items only", "own window")
+    opt("5", "Single app…", "own window")
+    opt("s", "Salesforce", "own window · runs beside the Microsoft apps")
     grp("DATA & SETTINGS")
     opt("6", "Open viewer in browser")
     opt("7", "Proxy", "set / check exit IP / clear")
@@ -864,7 +957,10 @@ def _menu_action(choice: str, profiles: list[tuple[str, str, bool]]) -> None:
         company = _ask_company(profiles, allow_new=False)
         if not company:
             return
-        main(["scrape", company] + (["--full"] if choice == "3" else []))
+        argv = ["scrape", company, "--source", "microsoft", "--window"]
+        if choice == "3":
+            argv.insert(4, "--full")
+        _start_window(company, "microsoft", JOBS["microsoft"], argv)
 
     elif choice == "5":
         if not profiles:
@@ -882,7 +978,8 @@ def _menu_action(choice: str, profiles: list[tuple[str, str, bool]]) -> None:
         argv = ["scrape", company, "--source", src]
         if full_ans in ("y", "yes"):
             argv.append("--full")
-        main(argv)
+        job = _job_of(src)
+        _start_window(company, job, _job_label(job, [src]), argv + ["--window"])
 
     elif choice == "6":
         main(["viewer"])
@@ -908,16 +1005,16 @@ def _menu_action(choice: str, profiles: list[tuple[str, str, bool]]) -> None:
         print("   " + ui.paint("b", ui.GOLD, ui.BOLD) + "  Logout + wipe one account's scraped data")
         print("   " + ui.paint("c", ui.GOLD, ui.BOLD) + "  Wipe EVERYTHING (all logins + all data)")
         sub = input("  Choose [a/b/c]: ").strip().lower()
-        busy = [aid for aid, _t, _l in profiles if _live_run(aid)]
+        busy = [aid for aid, _t, _l in profiles if _busy(aid)]
         if sub in ("a", "b"):
             company = _ask_company(profiles, allow_new=False)
             if company and company in busy:
-                ui.warn("menu", f"Salesforce is running in its own window for '{company}' - "
-                                "let it finish or close that window first")
+                ui.warn("menu", f"{' and '.join(_busy(company))} running in a window of its own "
+                                f"for '{company}' - let it finish or close that window first")
             elif company:
                 main(["logout", company] + (["--wipe"] if sub == "b" else []))
         elif sub == "c" and busy:
-            ui.warn("menu", "Salesforce is running in its own window - "
+            ui.warn("menu", "a scrape is running in a window of its own - "
                             "let it finish or close that window first")
         elif sub == "c":
             confirm = input("  Type " + ui.paint("YES", ui.FG["red"], ui.BOLD)
@@ -932,7 +1029,7 @@ def _menu_action(choice: str, profiles: list[tuple[str, str, bool]]) -> None:
         company = _ask_company(profiles, allow_new=False)
         if not company:
             return
-        live = _live_run(company)
+        live = _live_run(company, "salesforce")
         if live:
             ui.info("menu", f"Salesforce is already running in its own window "
                             f"(since {_hhmm(live.get('started'))}) - nothing started")
@@ -948,7 +1045,7 @@ def _menu_action(choice: str, profiles: list[tuple[str, str, bool]]) -> None:
         argv = ["scrape", company, "--source", "salesforce", "--deep", "--window"]
         if sub == "b":
             argv += ["--max-items", "10"]
-        _start_sf_window(company, argv)
+        _start_window(company, "salesforce", "Salesforce", argv)
 
     elif choice == "9":
         if not profiles:
@@ -957,9 +1054,11 @@ def _menu_action(choice: str, profiles: list[tuple[str, str, bool]]) -> None:
         company = _ask_company(profiles, allow_new=False)
         if not company:
             return
-        if _live_run(company):
-            ui.warn("menu", f"Salesforce is running in its own window for '{company}' - "
-                            "let it finish or close that window first. Nothing deleted.")
+        busy = _busy(company)
+        if busy:
+            ui.warn("menu", f"{' and '.join(busy)} running in a window of its own for "
+                            f"'{company}' - let it finish or close that window first. "
+                            "Nothing deleted.")
             return
         count = _account_stats().get(company, (0, None))[0]
         print()
@@ -981,6 +1080,61 @@ def _menu_action(choice: str, profiles: list[tuple[str, str, bool]]) -> None:
         ui.warn("menu", "pick a number from 0 to 9, or s")
 
 
+_BUILTIN_INPUT = builtins.input
+_REFRESH_S = 3.0
+
+
+def _live_console() -> bool:
+    """A real Windows console, typed at by a person (not a script or a test)."""
+    if os.name != "nt" or builtins.input is not _BUILTIN_INPUT:
+        return False
+    try:
+        return sys.stdin.isatty()
+    except Exception:
+        return False
+
+
+def _read_choice(prompt: str, watch=None) -> str | None:
+    """The menu's prompt. Returns what was typed, or None to redraw.
+
+    While a job runs in its own window the menu should keep up with it without
+    Enter being pressed: on a real console, keys are read one by one, and
+    while nothing has been typed the job lines are re-checked every few
+    seconds - when they change, the menu is redrawn (None).
+    """
+    if watch is None or not _live_console():
+        return input(prompt).strip().lower()
+    import msvcrt
+    print(prompt, end="", flush=True)
+    seen = watch()
+    buf = ""
+    next_check = time.monotonic() + _REFRESH_S
+    while True:
+        if msvcrt.kbhit():
+            ch = msvcrt.getwch()
+            if ch in ("\r", "\n"):
+                print()
+                return buf.strip().lower()
+            if ch == "\x03":
+                raise KeyboardInterrupt
+            if ch in ("\x00", "\xe0"):              # arrows, F-keys: a second code follows
+                msvcrt.getwch()
+            elif ch == "\x08":
+                if buf:
+                    buf = buf[:-1]
+                    print("\b \b", end="", flush=True)
+            elif ch.isprintable():
+                buf += ch
+                print(ch, end="", flush=True)
+            continue
+        if not buf and time.monotonic() >= next_check:
+            if watch() != seen:
+                print()
+                return None
+            next_check = time.monotonic() + _REFRESH_S
+        time.sleep(0.05)
+
+
 def cmd_menu(args: argparse.Namespace) -> int:
     """Interactive, branded console launcher for double-click RDP operation."""
     while True:
@@ -990,7 +1144,12 @@ def cmd_menu(args: argparse.Namespace) -> int:
         _render_menu(profiles, stats)
 
         try:
-            choice = input("\n  " + ui.paint("❯", ui.GOLD, ui.BOLD) + " Select [0-9, s]  (Enter refreshes): ").strip().lower()
+            running = any(_busy(aid) for aid, _t, _l in profiles)
+            watch = (lambda: [_job_status(aid, job) for aid, _t, _l in profiles for job in JOBS]) \
+                if running else None
+            choice = _read_choice("\n  " + ui.paint("❯", ui.GOLD, ui.BOLD) + " Select [0-9, s]"
+                                  + ui.paint("  (updates by itself while a window runs)"
+                                             if running else "", ui.DIM) + ": ", watch)
         except (EOFError, KeyboardInterrupt):
             print()
             return 0
@@ -998,7 +1157,7 @@ def cmd_menu(args: argparse.Namespace) -> int:
         if choice in ("0", "q", "quit", "exit"):
             ui.clear()
             return 0
-        if not choice:          # Enter alone: redraw, e.g. to see the Salesforce window's progress
+        if not choice:          # redraw: a window's progress moved on, or Enter alone
             continue
 
         print()
@@ -1040,7 +1199,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("scrape", help="run scrapers for one company")
     sp.add_argument("company")
-    sp.add_argument("--source", choices=ALL_SOURCES + ["all"], default="all")
+    sp.add_argument("--source", choices=ALL_SOURCES + ["all", "microsoft"], default="all",
+                    help="one app, 'microsoft' (every app but Salesforce) or 'all'")
     sp.add_argument("--max-items", type=int, default=None)
     sp.add_argument("--full", action="store_true", help="ignore seen-ids; re-fetch everything")
     sp.add_argument("--deep", action="store_true",
