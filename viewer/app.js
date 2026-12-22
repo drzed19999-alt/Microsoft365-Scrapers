@@ -108,6 +108,32 @@ async function api(path, params){
   return r.json();
 }
 
+// A browser can hold an index.html from before the no-store headers existed,
+// and then quietly runs an old app.js for ever. Ask the server which build it
+// has; if it is not this one, reload once, and if that does not take, say so
+// rather than letting the user chase a bug that was fixed days ago.
+const BUILD = (() => {
+  try { return new URL(import.meta.url).searchParams.get("v") || "0"; }
+  catch (e) { return "0"; }
+})();
+(async () => {
+  try {
+    const r = await fetch("/version", { cache: "no-store" });
+    const v = String((await r.json()).v);
+    const stamp = document.getElementById("build-stamp");
+    if (stamp) stamp.textContent = "build " + v;
+    if (v === BUILD || v === "0") return;
+    const key = "m365-reloaded-for-" + v;
+    if (!sessionStorage.getItem(key)){
+      sessionStorage.setItem(key, "1");
+      location.reload();
+      return;
+    }
+    showFatal("Stale page", `your browser is running build ${BUILD}, the server has ${v}. `
+      + `A reload did not pick it up - clear this site's cache.`);
+  } catch (e) { /* server not reachable; the panes report that themselves */ }
+})();
+
 // An uncaught error anywhere used to vanish into the console, leaving a blank
 // pane and no way to tell a bug from an empty result. Put it on the page.
 function showFatal(what, err){
@@ -527,7 +553,10 @@ function renderSfRecord(item, source){
   const left = el("div","sf-detail");
   const right = el("div","sf-related");
 
-  const sections = meta.sections || sfSectionsFromBody(item.body_text, meta);
+  let sections = meta.sections || sfSectionsFromBody(item.body_text, meta);
+  if (!sections.length && meta.fields && Object.keys(meta.fields).length){
+    sections = [{ title: "Details", fields: Object.entries(meta.fields) }];
+  }
   if (sections.length){
     for (const sec of sections){
       const box = el("div","sf-section");

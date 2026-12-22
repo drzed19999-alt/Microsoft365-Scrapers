@@ -280,3 +280,6 @@ table.sf-table{border-collapse:separate;border-spacing:0;width:max-content;min-w
   background:var(--panel);border-top:2px solid var(--danger);color:var(--danger);
   font-family:var(--mono);font-size:.78rem;line-height:1.5;padding:.6rem .9rem;
   white-space:pre-wrap;max-height:40vh;overflow:auto}
+
+.build-stamp{font-family:var(--mono);font-size:.6rem;color:var(--muted);opacity:.55;
+  margin-left:.5rem;letter-spacing:.02em}

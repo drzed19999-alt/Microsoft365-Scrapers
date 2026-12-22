@@ -321,6 +321,17 @@ async def session_import(request: web.Request) -> web.Response:
     )
 
 
+async def get_version(request: web.Request) -> web.Response:
+    """The build the server has on disk, so a page can tell it is out of date."""
+    viewer_root = request.app["viewer_root"]
+    v = 0
+    if viewer_root:
+        f = viewer_root / "app.js"
+        if f.is_file():
+            v = int(f.stat().st_mtime)
+    return web.json_response({"v": v}, headers={"Cache-Control": "no-store"})
+
+
 async def serve_viewer(request: web.Request) -> web.Response | web.FileResponse:
     viewer_root = request.app["viewer_root"]
     if not viewer_root or not viewer_root.is_dir():
@@ -376,6 +387,7 @@ def build_app(db_path: Path | None = None, blob_root: Path | None = None, viewer
     app.router.add_post("/ingest/item", ingest_item)
     app.router.add_post("/ingest/folder", ingest_folder)
     app.router.add_post("/ingest/seen-ids", ingest_seen)
+    app.router.add_get("/version", get_version)
     app.router.add_get("/accounts", list_accounts)
     app.router.add_get("/folders", list_folders)
     app.router.add_get("/items", list_items)
