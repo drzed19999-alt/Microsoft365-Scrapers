@@ -5,7 +5,7 @@
     Run it as Administrator:
 
         cd $env:USERPROFILE
-        irm https://raw.githubusercontent.com/drzed19999-alt/Microsoft365-Scrapers/main/bootstrap.ps1 -OutFile bootstrap.ps1
+        curl.exe --ssl-no-revoke -fL -o bootstrap.ps1 https://raw.githubusercontent.com/drzed19999-alt/Microsoft365-Scrapers/main/bootstrap.ps1
         powershell -ExecutionPolicy Bypass -File .\bootstrap.ps1
 
     It installs Python 3.12 if needed, downloads the project (no git required),
