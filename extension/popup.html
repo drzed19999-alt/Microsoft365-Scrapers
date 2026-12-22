@@ -2,58 +2,138 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <title>M365 Lake - Session Bridge</title>
+  <title>OUTLAWS - Session Bridge</title>
   <style>
-    :root { color-scheme: light dark; }
+    :root {
+      color-scheme: dark;
+      --bg:#0b0b0d; --panel:#111216; --panel-2:#16181c; --elev:#1d1f24;
+      --border:#2a2c32; --border-soft:#202228;
+      --gold:#f2b705; --gold-bright:#ffcb2e; --gold-dim:#120e02;
+      --text:#f4f4f5; --muted:#9aa0a6; --muted-2:#6b7077;
+      --good:#53c08a; --danger:#e06b6b;
+      --radius:12px; --radius-sm:8px;
+    }
+    * { box-sizing: border-box; }
     body {
       font: 13px/1.45 "Segoe UI", system-ui, sans-serif;
-      width: 320px; margin: 0; padding: 14px;
+      width: 328px; margin: 0; padding: 0;
+      background: var(--bg); color: var(--text);
+      -webkit-font-smoothing: antialiased;
     }
-    h1 { font-size: 14px; margin: 0 0 2px; }
-    .sub { color: #666; margin: 0 0 12px; font-size: 12px; }
-    label { display: block; font-weight: 600; margin: 10px 0 4px; }
+
+    /* --- brand header, mirrors the viewer's topbar --- */
+    .topbar {
+      display: flex; align-items: center; gap: .6rem;
+      padding: 13px 16px;
+      background: linear-gradient(180deg,#121317,#0d0e11);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand-badge { width: 34px; height: 34px; display: block; flex: 0 0 auto; }
+    .brand-badge svg { width: 100%; height: 100%; display: block;
+      filter: drop-shadow(0 1px 4px rgba(242,183,5,.35)); }
+    .brand-badge rect { fill: var(--gold); }
+    .brand-badge text { fill: var(--gold-dim); font-family: Georgia,"Times New Roman",serif;
+      font-weight: 700; font-size: 58px; }
+    .brand-text { display: flex; flex-direction: column; line-height: 1.1; }
+    .brand-word { font-weight: 800; letter-spacing: .18em; color: var(--gold); font-size: 1.05rem; }
+    .brand-sub { color: var(--muted-2); font-size: .64rem; letter-spacing: .14em;
+      text-transform: uppercase; margin-top: 2px; }
+
+    .body { padding: 14px 16px; }
+    .sub { color: var(--muted); margin: 0 0 14px; font-size: 12px; }
+
+    label { display: block; font-weight: 600; margin: 10px 0 5px; color: var(--text); }
     input[type=text] {
-      width: 100%; box-sizing: border-box; padding: 6px 8px;
-      border: 1px solid #bbb; border-radius: 4px; font: inherit;
+      width: 100%; padding: 7px 9px; font: inherit;
+      background: var(--panel-2); color: var(--text);
+      border: 1px solid var(--border); border-radius: var(--radius-sm);
     }
-    .row { display: flex; gap: 14px; align-items: center; margin-top: 6px; }
-    .row label { font-weight: 400; margin: 0; display: flex; gap: 5px; align-items: center; }
+    input[type=text]::placeholder { color: var(--muted-2); }
+    input[type=text]:focus { outline: none; border-color: var(--gold);
+      box-shadow: 0 0 0 3px rgba(242,183,5,.14); }
+
+    .row { display: flex; gap: 16px; align-items: center; margin-top: 8px; }
+    .row label { font-weight: 400; margin: 0; display: flex; gap: 6px; align-items: center;
+      color: var(--muted); cursor: pointer; }
+    .row input[type=radio] { accent-color: var(--gold); margin: 0; }
+
     button {
-      width: 100%; margin-top: 14px; padding: 9px;
-      font: inherit; font-weight: 600; color: #fff; background: #0f6cbd;
-      border: 0; border-radius: 4px; cursor: pointer;
+      width: 100%; margin-top: 16px; padding: 10px;
+      font: inherit; font-weight: 700; letter-spacing: .02em;
+      color: var(--gold-dim); background: var(--gold);
+      border: 0; border-radius: var(--radius-sm); cursor: pointer;
     }
-    button:hover:not(:disabled) { background: #0c599b; }
-    button:disabled { background: #9bb8d4; cursor: default; }
-    #status { margin-top: 12px; font-size: 12px; white-space: pre-wrap; }
-    .ok   { color: #0a7d32; }
-    .err  { color: #b3261e; }
-    .muted{ color: #666; }
-    details { margin-top: 10px; font-size: 11px; color: #666; }
-    code { background: rgba(127,127,127,.15); padding: 1px 4px; border-radius: 3px; }
+    button:hover:not(:disabled) { background: var(--gold-bright); }
+    button:disabled { background: var(--elev); color: var(--muted-2); cursor: default; }
+
+    #status { margin-top: 13px; font-size: 12px; white-space: pre-wrap; }
+    .ok   { color: var(--good); }
+    .err  { color: var(--danger); }
+    .muted{ color: var(--muted); }
+
+    details { margin-top: 12px; font-size: 11px; color: var(--muted-2); }
+    details summary { cursor: pointer; }
+    code { background: rgba(242,183,5,.12); color: var(--gold-bright);
+      padding: 1px 4px; border-radius: 3px; }
+
+    /* --- footer: Telegram channel --- */
+    .footer {
+      margin-top: 2px; padding: 11px 16px;
+      border-top: 1px solid var(--border-soft);
+      background: var(--panel);
+      display: flex; align-items: center; justify-content: center; gap: .4rem;
+    }
+    .tg-link {
+      display: inline-flex; align-items: center; gap: .4rem;
+      color: var(--muted); text-decoration: none; font-size: 12px;
+      letter-spacing: .02em;
+    }
+    .tg-link:hover { color: var(--gold-bright); }
+    .tg-link svg { width: 15px; height: 15px; display: block; }
+    .tg-link .handle { font-weight: 600; }
   </style>
 </head>
 <body>
-  <h1>M365 Lake - Session Bridge</h1>
-  <p class="sub">Sends this browser's Microsoft sign-in to the local scraper.</p>
+  <header class="topbar">
+    <span class="brand-badge" aria-hidden="true">
+      <svg viewBox="0 0 100 100"><rect x="4" y="4" width="92" height="92" rx="22"/><text x="50" y="73" text-anchor="middle">$</text></svg>
+    </span>
+    <span class="brand-text">
+      <span class="brand-word">OUTLAWS</span>
+      <span class="brand-sub">M365 Lake &middot; Session Bridge</span>
+    </span>
+  </header>
 
-  <label for="account">Company / account id</label>
-  <input type="text" id="account" placeholder="e.g. biodesix" autocomplete="off" spellcheck="false">
+  <div class="body">
+    <p class="sub">Sends this browser's Microsoft sign-in to the local scraper.</p>
 
-  <div class="row">
-    <label><input type="radio" name="atype" value="work" checked> Work / school</label>
-    <label><input type="radio" name="atype" value="personal"> Personal</label>
+    <label for="account">Company / account id</label>
+    <input type="text" id="account" placeholder="e.g. acme" autocomplete="off" spellcheck="false">
+
+    <div class="row">
+      <label><input type="radio" name="atype" value="work" checked> Work / school</label>
+      <label><input type="radio" name="atype" value="personal"> Personal</label>
+    </div>
+
+    <button id="send">Send session to M365 Lake</button>
+    <div id="status" class="muted">Sign in to Microsoft 365 in this browser first.</div>
+
+    <details>
+      <summary>How this works</summary>
+      Reads the Microsoft cookies already in this browser and posts them to
+      <code>127.0.0.1:8765</code>, where the scraper stores them as its session.
+      Nothing leaves your machine. Re-send whenever the scraper reports expired cookies.
+    </details>
   </div>
 
-  <button id="send">Send session to M365 Lake</button>
-  <div id="status" class="muted">Sign in to Microsoft 365 in this browser first.</div>
-
-  <details>
-    <summary>How this works</summary>
-    Reads the Microsoft cookies already in this browser and posts them to
-    <code>127.0.0.1:8765</code>, where the scraper stores them as its session.
-    Nothing leaves your machine. Re-send whenever the scraper reports expired cookies.
-  </details>
+  <footer class="footer">
+    <a class="tg-link" href="https://t.me/itstheoutlaws" target="_blank" rel="noopener">
+      <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+        <path d="M21.94 4.3 18.6 19.9c-.25 1.1-.9 1.37-1.83.86l-5.05-3.72-2.44 2.35c-.27.27-.5.5-1 .5l.36-5.1L17.9 6.3c.4-.36-.09-.56-.62-.2L6.4 13.07 1.4 11.5c-1.08-.34-1.1-1.08.23-1.6l19.3-7.44c.9-.33 1.69.2 1.4 1.84z"/>
+      </svg>
+      <span>Telegram:</span><span class="handle">@itstheoutlaws</span>
+    </a>
+  </footer>
 
   <script src="popup.js"></script>
 </body>
