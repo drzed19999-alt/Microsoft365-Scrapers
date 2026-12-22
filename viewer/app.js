@@ -263,7 +263,15 @@ async function loadItem(source, itemId){
   try { ({ item } = await api("/item",{ account_id:state.accountId, source, item_id:itemId })); }
   catch(e){ box.innerHTML = `<div class="empty">Error: ${esc(e.message)}</div>`; return; }
   box.innerHTML = "";
-  box.appendChild(renderItem(item, source));
+  // A throw in a renderer used to leave the pane blank with nothing in the UI
+  // to say why - the error only reached the console. Show it instead.
+  try {
+    box.appendChild(renderItem(item, source));
+  } catch (err) {
+    console.error("render failed", err);
+    box.innerHTML = `<div class="pane-pad"><div class="empty">Could not render this record:
+      <br><code>${esc(err && err.message || String(err))}</code></div></div>`;
+  }
   syncSfMode(true);
   setIcons(box);
   // re-mark the row active

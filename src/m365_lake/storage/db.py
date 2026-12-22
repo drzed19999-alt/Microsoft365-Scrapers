@@ -349,7 +349,8 @@ def list_items(
         sql = f"""
             SELECT i.account_id, i.source, i.item_id, i.folder_id, i.item_type,
                    i.subject, i.sender_name, i.sender_address, i.received_at,
-                   i.has_attachments, snippet(items_fts, 2, '<mark>', '</mark>', '…', 20) AS snippet
+                   i.has_attachments, i.raw_meta_json,
+                   snippet(items_fts, 2, '<mark>', '</mark>', '…', 20) AS snippet
             FROM items i
             JOIN items_fts ON items_fts.rowid = i.rowid
             WHERE {where} AND items_fts MATCH ?
@@ -361,7 +362,7 @@ def list_items(
         sql = f"""
             SELECT i.account_id, i.source, i.item_id, i.folder_id, i.item_type,
                    i.subject, i.sender_name, i.sender_address, i.received_at,
-                   i.has_attachments, NULL AS snippet
+                   i.has_attachments, i.raw_meta_json, NULL AS snippet
             FROM items i
             WHERE {where}
             ORDER BY i.received_at DESC
@@ -369,7 +370,17 @@ def list_items(
         """
         args.extend([limit, offset])
     rows = conn.execute(sql, args).fetchall()
-    return [dict(r) for r in rows]
+    out = []
+    for r in rows:
+        d = dict(r)
+        raw = d.pop("raw_meta_json", None)
+        if raw:
+            try:
+                d["raw_meta"] = json.loads(raw)
+            except Exception:
+                pass
+        out.append(d)
+    return out
 
 
 def get_item(conn: sqlite3.Connection, account_id: str, source: str, item_id: str) -> dict | None:
